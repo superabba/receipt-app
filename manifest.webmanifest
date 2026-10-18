@@ -1,0 +1,16 @@
+{
+  "name": "영수증 최저가 장부",
+  "short_name": "최저가 장부",
+  "description": "영수증을 찍거나 직접 입력해 상품마다 가장 싸게 산 날짜와 매장을 기록하는 장보기 장부",
+  "lang": "ko",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ECEFED",
+  "theme_color": "#ECEFED",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
