@@ -1,4 +1,5 @@
-/* 영수증 최저가 장부: 화면, 기기 안 저장(IndexedDB), 글자 인식(Tesseract.js), 백업 */
+
+/* 영수증 최저가 장부 (GitHub 버전): 화면, 기기 안 저장(IndexedDB), 글자 인식(PP-OCRv5), 백업 */
 (() => {
   "use strict";
   const P = window.ReceiptParse;
@@ -95,15 +96,18 @@
     },
   };
 
+  const dbErrMsg = e => e && e.name === "QuotaExceededError"
+    ? "폰 저장 공간이 부족해 저장하지 못했어요. 오래된 영수증을 지우거나 백업한 뒤 정리해 주세요."
+    : "저장하지 못했어요. 다시 눌러 주세요.";
+
   /* ---------- state ---------- */
   const S = {
     dbState: "loading", receipts: [], products: [],
     pById: new Map(), byKey: new Map(), byAlias: new Map(), byBarcode: new Map(),
     stats: new Map(), draftStats: new Map(), similar: new Map(),
     pages: [], draft: null, reading: null,
-    ocr: { worker: null, onProgress: null },
     photoUrls: new Map(),
-    tab: "scan", openP: null, openR: null, confirm: null, installEvt: null,
+    tab: "scan", openP: null, openR: null, confirm: null, installEvt: null, cat: "",
   };
 
   let toastT;
@@ -137,8 +141,9 @@
     for (const s of m.values()) {
       s.buys.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
       s.last = s.buys[0];
-      // newest first, strict "<" keeps the most recent purchase when prices tie
-      s.min = s.buys.reduce((best, b) => (!best || b.unit < best.unit - 1e-9) ? b : best, null);
+      // newest first, strict "<" keeps the most recent purchase when prices tie;
+      // a free or unread (0원) line never counts as the lowest price
+      s.min = s.buys.filter(b => b.unit > 0).reduce((best, b) => (!best || b.unit < best.unit - 1e-9) ? b : best, null) || s.last;
     }
     return m;
   }
@@ -189,11 +194,22 @@
     S.tab = TABS.includes(h) ? h : LS.get("tab", "scan");
     if (!TABS.includes(S.tab)) S.tab = "scan";
     const sort = LS.get("sort", "recent");
-    if (["recent", "name", "count"].includes(sort)) byId("sort").value = sort;
+    if (["recent", "name", "count", "cat"].includes(sort)) byId("sort").value = sort;
+    S.cat = String(LS.get("cat", "") || "");
     renderTabs(); renderPages();
     try { await DB.open(); await reload(); S.dbState = "ready"; }
     catch { S.dbState = "none"; }
     renderAll();
+    byId("clipBtn").hidden = !(navigator.clipboard && navigator.clipboard.readText);
+    // Text shared from another app (갤러리 텍스트 추출 → 공유 → 최저가 장부) arrives as ?text=…
+    const qs = new URLSearchParams(location.search);
+    const shared = [qs.get("title"), qs.get("text"), qs.get("url")].filter(Boolean).join("\n").trim();
+    if (shared) {
+      try { history.replaceState(null, "", location.pathname + "#scan"); } catch {}
+      setTab("scan");
+      byId("pasteText").value = shared;
+      if (S.dbState === "ready") parseText(shared);
+    }
     const local = location.hostname === "localhost" || location.hostname === "127.0.0.1";
     if ("serviceWorker" in navigator && (location.protocol === "https:" || local)) navigator.serviceWorker.register("sw.js").catch(() => {});
   }
@@ -233,14 +249,23 @@
   }
 
   /* ---------- scan: photos ---------- */
+  function writeBlocker() {
+    if (S.dbState === "loading") return { msg: "기록 불러오는 중…", soft: true };
+    if (S.dbState === "none") return { msg: "이 브라우저에서는 기록을 저장할 수 없어요. 사생활 보호(시크릿) 모드라면 일반 창에서 열어 주세요." };
+    return null;
+  }
   function renderScanAvail() {
-    const el = byId("scanAvail"), none = S.dbState === "none";
-    el.hidden = !none;
-    if (none) el.textContent = "이 브라우저에서는 기록을 저장할 수 없어요. 사생활 보호(시크릿) 모드라면 일반 창에서 열어 주세요.";
-    byId("manualBtn").disabled = S.dbState !== "ready";
+    const wb = writeBlocker(), el = byId("scanAvail");
+    el.hidden = !wb;
+    if (wb) { el.textContent = wb.msg; el.className = wb.soft ? "hint" : "warn"; }
+    byId("manualBtn").disabled = !!wb;
     updateReadBtn();
   }
-  function updateReadBtn() { byId("readBtn").disabled = S.dbState !== "ready" || !S.pages.length || !!S.reading; }
+  function updateReadBtn() {
+    const n = S.pages.length, apart = n > 1 && !byId("oneReceiptChk").checked;
+    byId("readBtn").textContent = apart ? `영수증 ${n}장 따로 읽기` : "영수증 읽기";
+    byId("readBtn").disabled = !!writeBlocker() || !n || !!S.reading || !!S.batch;
+  }
   function renderReminder() {
     const el = byId("bkRemind"), last = LS.get("lastBackup", null), d = daysSince(last);
     const show = S.dbState === "ready" && S.receipts.length >= 3 && (last == null || d >= 14);
@@ -266,7 +291,9 @@
   const rotStyle = rot => `transform:rotate(${rot}deg)${rot % 180 ? " scale(.78)" : ""}`;
   function renderPages() {
     const el = byId("pages"), n = S.pages.length;
-    el.hidden = !n; byId("pagesHint").hidden = !n;
+    // while photos are being read one by one, the strip is locked
+    el.hidden = !n || !!S.batch; byId("pagesHint").hidden = !n || !!S.batch;
+    byId("oneReceiptRow").hidden = n < 2 || !!S.batch;
     el.innerHTML = S.pages.map((p, i) => `<li>
       <div class="pg-img"><img src="${p.url}" alt="${i + 1}번째 사진" style="${rotStyle(p.rot)}"><button type="button" class="icon-btn" data-act="pg-del" data-i="${i}" aria-label="${i + 1}번째 사진 빼기">✕</button></div>
       <div class="pg-ctl">
@@ -286,126 +313,467 @@
     updateReadBtn();
   }
 
-  // Draws a photo upright (with the page's rotation), scaled to at most maxPx pixels
-  // and, for small images, up to minW wide so receipt text is large enough to read.
-  function drawPage(p, maxPx, minW) {
+  // Draws a photo upright (with the page's rotation), scaled to at most maxPx pixels.
+  function drawPage(p, maxPx) {
     const rot = ((p.rot || 0) % 360 + 360) % 360, swap = rot === 90 || rot === 270;
     const w0 = swap ? p.h : p.w, h0 = swap ? p.w : p.h;
-    let sc = Math.min(1, Math.sqrt(maxPx / (w0 * h0)));
-    if (minW && w0 * sc < minW) sc = Math.min(minW / w0, 2.5, Math.sqrt(8000000 / (w0 * h0)));
+    const sc = Math.min(1, Math.sqrt(maxPx / (w0 * h0)));
     const c = document.createElement("canvas");
     c.width = Math.max(1, Math.round(w0 * sc)); c.height = Math.max(1, Math.round(h0 * sc));
-    const g = c.getContext("2d", { willReadFrequently: true });
+    const g = c.getContext("2d");
     g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
     g.translate(c.width / 2, c.height / 2); g.rotate(rot * Math.PI / 180);
     g.drawImage(p.img, -p.w * sc / 2, -p.h * sc / 2, p.w * sc, p.h * sc);
     return c;
   }
-  // Evens out shadows and uneven light: each pixel is divided by the brightness around it,
-  // so paper becomes white and print stays dark before the text is read.
-  function flatten(c) {
-    const w = c.width, h = c.height, g = c.getContext("2d", { willReadFrequently: true });
-    const img = g.getImageData(0, 0, w, h), d = img.data, n = w * h, gray = new Uint8Array(n);
-    for (let i = 0, j = 0; i < n; i++, j += 4) gray[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
-    const W = w + 1, I = new Uint32Array(W * (h + 1));
-    for (let y = 1; y <= h; y++) {
-      let row = 0; const yo = (y - 1) * w;
-      for (let x = 1; x <= w; x++) { row += gray[yo + x - 1]; I[y * W + x] = I[(y - 1) * W + x] + row; }
-    }
-    const half = Math.max(8, Math.round(w / 24));
-    for (let y = 0; y < h; y++) {
-      const y1 = Math.max(0, y - half), y2 = Math.min(h - 1, y + half);
-      for (let x = 0; x < w; x++) {
-        const x1 = Math.max(0, x - half), x2 = Math.min(w - 1, x + half), cnt = (x2 - x1 + 1) * (y2 - y1 + 1);
-        const mean = (I[(y2 + 1) * W + x2 + 1] - I[y1 * W + x2 + 1] - I[(y2 + 1) * W + x1] + I[y1 * W + x1]) / cnt;
-        let v = mean > 0 ? gray[y * w + x] * 235 / mean : 255;
-        if (v > 255) v = 255;
-        const j = (y * w + x) * 4;
-        d[j] = d[j + 1] = d[j + 2] = v; d[j + 3] = 255;
-      }
-    }
-    g.putImageData(img, 0, 0);
-    return c;
-  }
   const canvasBlob = (c, q) => new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error("toBlob")), "image/jpeg", q));
+  /* ---------- scan: reading the photo on this phone with PP-OCRv5 ---------- */
+  // PaddleOCR's PP-OCRv5 (the official ONNX exports on Hugging Face): PP-OCRv5_mobile_det finds the text,
+  // korean_PP-OCRv5_mobile_rec reads it. ONNX Runtime Web runs both in a worker, so the page stays usable and
+  // the photo never leaves the phone. Runtime and models sit in ocr/ beside this page; the models are kept in
+  // the browser cache after the first read. The text then goes through the same rules as Galaxy text (ReceiptParse).
+  const ORT_BASE = new URL("ocr/", document.baseURI).href;
+  // The same file names as the claude.ai page, which cannot serve .onnx; they are read as plain bytes.
+  const OCR_FILES = [["det", "ocr/det.onnx.wasm", 4826518], ["rec", "ocr/rec.onnx.wasm", 13418787], ["wasm", "ocr/ort-wasm-simd-threaded.wasm", 11246032], ["dict", "ocr/korean_dict.txt", 47451]];
+  const OCR = { worker: null, ready: null, seq: 0, waits: new Map(), tells: new Set(), queue: Promise.resolve() };
 
-  /* ---------- scan: reading text on the phone ---------- */
-  const TESS_URL = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
-  const OCR_STEPS = {
-    "loading tesseract core": "인식 엔진 불러오는 중",
-    "initializing tesseract": "인식 엔진 준비 중",
-    "loading language traineddata": "한글 인식 데이터 받는 중 (처음 한 번만)",
-    "initializing api": "인식 준비 중",
-    "recognizing text": "글자 읽는 중",
-  };
-  const loadScript = src => new Promise((res, rej) => {
-    const s = document.createElement("script");
-    s.src = src; s.onload = res; s.onerror = () => rej(new Error("script"));
-    document.head.appendChild(s);
-  });
-  async function getWorker() {
-    if (S.ocr.worker) return S.ocr.worker;
-    if (!window.Tesseract) await loadScript(TESS_URL);
-    const w = await window.Tesseract.createWorker(["kor", "eng"], 1, { logger: m => { if (S.ocr.onProgress) S.ocr.onProgress(m); } });
-    await w.setParameters({ tessedit_pageseg_mode: "6", preserve_interword_spaces: "1" });
-    S.ocr.worker = w;
-    return w;
-  }
-  function dropWorker() {
-    try { if (S.ocr.worker) S.ocr.worker.terminate(); } catch {}
-    S.ocr.worker = null;
-  }
-  async function readReceipt() {
-    if (S.dbState !== "ready" || !S.pages.length || S.reading) return;
-    hideReadErr();
-    const job = { cancelled: false };
-    S.reading = job;
-    let label = "";
-    S.ocr.onProgress = m => {
-      if (S.reading !== job) return;
-      const step = OCR_STEPS[m.status];
-      if (!step) return;
-      const pct = m.progress > 0 && m.progress < 1 ? ` ${Math.round(m.progress * 100)}%` : "";
-      setReading(true, `${label}${step}${pct}`);
-    };
-    setReading(true, "글자 인식 준비 중…");
-    try {
-      const worker = await getWorker();
-      const lines = [], texts = [];
-      for (let i = 0; i < S.pages.length; i++) {
-        if (job.cancelled) return;
-        label = S.pages.length > 1 ? `사진 ${i + 1}/${S.pages.length} · ` : "";
-        setReading(true, `${label}사진 보정 중`);
-        await new Promise(r => setTimeout(r, 30));
-        const canvas = flatten(drawPage(S.pages[i], 3500000, 1000));
-        const { data } = await worker.recognize(canvas);
-        const ls = data.lines && data.lines.length
-          ? data.lines.map(l => ({ text: String(l.text || "").replace(/\n+$/, ""), conf: l.confidence }))
-          : String(data.text || "").split("\n").map(t => ({ text: t, conf: data.confidence }));
-        lines.push(...ls);
-        texts.push(String(data.text || "").trim());
+  // Runs inside the worker (sent as its source text), so it may only use what it defines itself.
+  function ocrWorkerMain() {
+    let ort, det, rec, chars;
+    const stopped = new Set();
+    const post = (m, t) => self.postMessage(m, t || []);
+    self.onmessage = async e => {
+      const m = e.data;
+      try {
+        if (m.type === "init") {
+          importScripts(m.ortBase + "ort.wasm.min.js");
+          ort = self.ort;
+          // one thread, no extra worker: both the runtime's module and the wasm binary come from this site
+          Object.assign(ort.env.wasm, { wasmPaths: m.ortBase, wasmBinary: m.wasm, numThreads: 1, proxy: false });
+          ort.env.logLevel = "error";
+          const opt = { executionProviders: ["wasm"], graphOptimizationLevel: "all", logSeverityLevel: 3 };
+          det = await ort.InferenceSession.create(new Uint8Array(m.det), opt);
+          rec = await ort.InferenceSession.create(new Uint8Array(m.rec), opt);
+          chars = m.dict;
+          post({ id: m.id, ok: true });
+        } else if (m.type === "stop") {
+          stopped.add(m.target);
+        } else if (m.type === "read") {
+          // a short pause lets a "stop" message in between two steps
+          const check = async () => { await new Promise(r => setTimeout(r, 0)); if (stopped.delete(m.id)) throw new Error("stopped"); };
+          const lines = await readImage({ w: m.w, h: m.h, px: new Uint8ClampedArray(m.data) }, msg => post({ id: m.id, progress: msg }), check);
+          post({ id: m.id, ok: true, lines });
+        }
+      } catch (err) {
+        post({ id: m.id, ok: false, error: String((err && err.message) || err) });
       }
-      if (job.cancelled) return;
-      S.reading = null; setReading(false);
-      const parsed = P.parseReceipt(lines);
-      if (parsed.lineCount < 2) { showReadErr("영수증 글자를 거의 읽지 못했어요. 밝은 곳에서 영수증이 화면을 가득 채우게 다시 찍거나, 직접 입력해 주세요."); return; }
-      openDraft(draftFromParsed(parsed, texts.join("\n\n")));
-    } catch {
-      if (job.cancelled) return;
-      S.reading = null; setReading(false); dropWorker();
-      showReadErr(navigator.onLine === false
-        ? "처음 한 번은 인터넷에 연결돼 있어야 한글 인식 데이터를 받을 수 있어요. 연결한 뒤 다시 눌러 주세요."
-        : "글자 인식 중 문제가 생겼어요. 다시 눌러 주세요. 계속 안 되면 직접 입력해 주세요.");
+    };
+
+    // bilinear sample of channel ch (0 R, 1 G, 2 B) at (x, y), clamped to the edges
+    function sample(img, x, y, ch) {
+      const { w, h, px } = img;
+      x = x < 0 ? 0 : x > w - 1 ? w - 1 : x; y = y < 0 ? 0 : y > h - 1 ? h - 1 : y;
+      const x0 = x | 0, y0 = y | 0, x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0, ax = x - x0, ay = y - y0;
+      const a = px[(y0 * w + x0) * 4 + ch], b = px[(y0 * w + x1) * 4 + ch], c = px[(y1 * w + x0) * 4 + ch], d = px[(y1 * w + x1) * 4 + ch];
+      return (a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay;
+    }
+    const median = a => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
+
+    async function readImage(img, progress, check) {
+      progress("글자 위치 찾는 중…");
+      await check();
+      const boxes = await detect(img);
+      // similar widths go into one batch, as PaddleOCR does
+      const order = boxes.map((b, i) => i).sort((a, b) => boxes[a].hl / boxes[a].ht - boxes[b].hl / boxes[b].ht);
+      for (let s = 0; s < order.length; s += 8) {
+        await check();
+        progress(`글자 읽는 중… ${Math.round(s / order.length * 100)}%`);
+        const idx = order.slice(s, s + 8), res = await recognize(img, idx.map(i => boxes[i]));
+        idx.forEach((i, k) => Object.assign(boxes[i], res[k]));
+      }
+      return toLines(boxes.filter(b => b.text.trim()));
+    }
+
+    // PP-OCRv5_mobile_det: probability map → text boxes (DB post-processing, thresh 0.3, box 0.6, unclip 1.5).
+    // Each connected region gets an oriented box from its own principal axis, so a tilted photo still crops cleanly.
+    async function detect(img) {
+      const { w, h } = img;
+      const sc = Math.min(1, Math.sqrt(2.2e6 / (w * h)), 4000 / Math.max(w, h));
+      const dw = Math.max(32, Math.round(w * sc / 32) * 32), dh = Math.max(32, Math.round(h * sc / 32) * 32);
+      const plane = dw * dh, x = new Float32Array(3 * plane), fx = w / dw, fy = h / dh;
+      const mean = [0.485, 0.456, 0.406], std = [0.229, 0.224, 0.225];
+      for (let y = 0; y < dh; y++) {
+        const sy = (y + 0.5) * fy - 0.5;
+        for (let xx = 0; xx < dw; xx++) {
+          const sx = (xx + 0.5) * fx - 0.5, o = y * dw + xx;
+          // channel order B, G, R like PaddleOCR's OpenCV input
+          for (let c = 0; c < 3; c++) x[c * plane + o] = (sample(img, sx, sy, 2 - c) / 255 - mean[c]) / std[c];
+        }
+      }
+      const out = await det.run({ [det.inputNames[0]]: new ort.Tensor("float32", x, [1, 3, dh, dw]) });
+      const prob = out[det.outputNames[0]].data;
+
+      const lab = new Int32Array(plane), stack = new Int32Array(plane), comps = [];
+      for (let i = 0; i < plane; i++) {
+        if (lab[i] || prob[i] <= 0.3) continue;
+        const id = comps.length + 1;
+        let top = 0, n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sp = 0;
+        stack[top++] = i; lab[i] = id;
+        while (top) {
+          const k = stack[--top], yy = (k / dw) | 0, xx = k - yy * dw;
+          n++; sx += xx; sy += yy; sxx += xx * xx; syy += yy * yy; sxy += xx * yy; sp += prob[k];
+          if (xx > 0 && !lab[k - 1] && prob[k - 1] > 0.3) { lab[k - 1] = id; stack[top++] = k - 1; }
+          if (xx < dw - 1 && !lab[k + 1] && prob[k + 1] > 0.3) { lab[k + 1] = id; stack[top++] = k + 1; }
+          if (yy > 0 && !lab[k - dw] && prob[k - dw] > 0.3) { lab[k - dw] = id; stack[top++] = k - dw; }
+          if (yy < dh - 1 && !lab[k + dw] && prob[k + dw] > 0.3) { lab[k + dw] = id; stack[top++] = k + dw; }
+        }
+        const cx = sx / n, cy = sy / n, vxx = sxx / n - cx * cx, vyy = syy / n - cy * cy, vxy = sxy / n - cx * cy;
+        const tr = vxx + vyy, det2 = Math.sqrt(Math.max(0, (vxx - vyy) * (vxx - vyy) / 4 + vxy * vxy));
+        const l1 = tr / 2 + det2, l2 = Math.max(1e-6, tr / 2 - det2);
+        comps.push({ n, cx, cy, score: sp / n, ang: 0.5 * Math.atan2(2 * vxy, vxx - vyy), elong: Math.sqrt(l1 / l2), ok: n >= 6 && sp / n >= 0.6 });
+      }
+      // short, square regions and a lone upright "1" (longest across the line) take the direction of the text lines
+      const textAng = median(comps.filter(c => c.ok && c.elong >= 3).map(c => c.ang));
+      for (const c of comps) {
+        if (c.elong < 2 || Math.abs(Math.sin(c.ang - textAng)) > 0.57) c.ang = textAng;
+        c.cs = Math.cos(c.ang); c.sn = Math.sin(c.ang);
+        c.u0 = c.v0 = Infinity; c.u1 = c.v1 = -Infinity;
+      }
+      for (let i = 0; i < plane; i++) {
+        const L = lab[i];
+        if (!L) continue;
+        const c = comps[L - 1];
+        if (!c.ok) continue;
+        const yy = (i / dw) | 0, xx = i - yy * dw, ex = xx - c.cx, ey = yy - c.cy;
+        const u = ex * c.cs + ey * c.sn, v = -ex * c.sn + ey * c.cs;
+        if (u < c.u0) c.u0 = u; if (u > c.u1) c.u1 = u; if (v < c.v0) c.v0 = v; if (v > c.v1) c.v1 = v;
+      }
+      const boxes = [];
+      for (const c of comps) {
+        if (!c.ok) continue;
+        const len = c.u1 - c.u0 + 1, thick = c.v1 - c.v0 + 1;
+        if (Math.min(len, thick) < 3) continue;
+        const d = len * thick * 1.5 / (2 * (len + thick));
+        if (Math.min(len, thick) + 2 * d < 5) continue;
+        // centre of the oriented box (the region's mean point need not be its middle)
+        const mu = (c.u0 + c.u1) / 2, mv = (c.v0 + c.v1) / 2;
+        const bx = c.cx + mu * c.cs - mv * c.sn, by = c.cy + mu * c.sn + mv * c.cs;
+        // back to photo pixels: the two axes were rounded to multiples of 32 separately
+        boxes.push({ cx: (bx + 0.5) * fx - 0.5, cy: (by + 0.5) * fy - 0.5, ang: Math.atan2(c.sn * fy, c.cs * fx),
+          hl: (len / 2 + d) * Math.hypot(c.cs * fx, c.sn * fy), ht: (thick / 2 + d) * Math.hypot(c.sn * fx, c.cs * fy), n: c.n });
+      }
+      return boxes.sort((a, b) => b.n - a.n).slice(0, 1000);
+    }
+
+    // korean_PP-OCRv5_mobile_rec: each box straightened to 48 px high, CTC greedy decoding with the model's dictionary
+    async function recognize(img, list) {
+      const H = 48, ws = list.map(b => Math.max(8, Math.min(3200, Math.ceil(H * b.hl / b.ht))));
+      const W = Math.max(320, ...ws), N = list.length, plane = H * W, x = new Float32Array(N * 3 * plane);
+      list.forEach((b, n) => {
+        const tw = ws[n], cs = Math.cos(b.ang), sn = Math.sin(b.ang), L = 2 * b.hl, T = 2 * b.ht, base = n * 3 * plane;
+        for (let v = 0; v < H; v++) {
+          const pv = ((v + 0.5) / H - 0.5) * T;
+          for (let u = 0; u < tw; u++) {
+            const pu = ((u + 0.5) / tw - 0.5) * L, sx = b.cx + pu * cs - pv * sn, sy = b.cy + pu * sn + pv * cs, o = v * W + u;
+            for (let c = 0; c < 3; c++) x[base + c * plane + o] = sample(img, sx, sy, 2 - c) / 127.5 - 1;
+          }
+        }
+      });
+      const out = await rec.run({ [rec.inputNames[0]]: new ort.Tensor("float32", x, [N, 3, H, W]) });
+      const o = out[rec.outputNames[0]], [, T, C] = o.dims, p = o.data;
+      const res = [];
+      for (let n = 0; n < N; n++) {
+        let prev = 0, text = "", ss = 0, cnt = 0;
+        for (let t = 0; t < T; t++) {
+          const off = (n * T + t) * C;
+          let best = 0, bv = p[off];
+          for (let k = 1; k < C; k++) if (p[off + k] > bv) { bv = p[off + k]; best = k; }
+          // index 0 is the CTC blank; the class after the dictionary is a space
+          if (best && best !== prev) { text += best <= chars.length ? chars[best - 1] : " "; ss += bv; cnt++; }
+          prev = best;
+        }
+        res.push({ text, score: cnt ? ss / cnt : 0 });
+      }
+      return res;
+    }
+
+    // Boxes on the same row become one line, left to right. Paper curls, so a row is followed from box to box:
+    // each box joins the row whose last box lies closest in height, not the row's average height.
+    function toLines(bs) {
+      const ang = median(bs.filter(b => b.hl > 2 * b.ht).map(b => b.ang)), cs = Math.cos(ang), sn = Math.sin(ang);
+      for (const b of bs) {
+        b.u = b.cx * cs + b.cy * sn; b.v = -b.cx * sn + b.cy * cs;
+        b.k = b.hl > 4 * b.ht ? Math.tan(b.ang - ang) : 0;   // how this box itself climbs or falls
+      }
+      bs.sort((a, b) => (a.u - a.hl) - (b.u - b.hl));
+      const rows = [];
+      for (const b of bs) {
+        let row = null, best = 1.1;
+        for (const r of rows) {
+          const a = r.items[r.items.length - 1];
+          if (a.u + a.hl > b.u - b.hl + 1.5 * b.ht) continue;   // side by side only
+          // half of the way by the left box's slope, half by the right one's
+          const mid = (a.u + b.u) / 2, gap = Math.abs((b.v - b.k * (b.u - mid)) - (a.v + a.k * (mid - a.u)));
+          const off = Math.min(gap, Math.abs(b.v - a.v)) / Math.min(a.ht, b.ht);
+          if (off < best) { best = off; row = r; }
+        }
+        if (row) row.items.push(b); else rows.push({ items: [b] });
+      }
+      for (const r of rows) r.v = r.items.reduce((t, b) => t + b.v, 0) / r.items.length;
+      rows.sort((a, b) => a.v - b.v);
+      return rows.map(r => {
+        r.items.sort((a, b) => a.u - b.u);
+        return { text: r.items.map(b => b.text.trim()).join(" "), conf: Math.round(100 * Math.min(...r.items.map(b => b.score))) };
+      });
     }
   }
-  function stopReading() {
-    const job = S.reading;
-    if (!job) return;
-    job.cancelled = true; S.reading = null; setReading(false); dropWorker();
+
+  // A model file from this page, kept in the browser's cache so it downloads once.
+  const OCR_CACHE = "ppocrv5-1";
+  async function ocrFile(path, size, tick) {
+    let cache = null;
+    try {
+      cache = await caches.open(OCR_CACHE);
+      const hit = await cache.match(path);
+      if (hit) {
+        const b = await hit.arrayBuffer();
+        if (b.byteLength === size) { tick(size); return b; }
+        await cache.delete(path);
+      }
+    } catch { cache = null; }
+    const res = await fetch(path);
+    if (!res.ok) throw new Error(path + " " + res.status);
+    let buf;
+    if (res.body && res.body.getReader) {
+      const rd = res.body.getReader(), parts = [];
+      let n = 0;
+      for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; tick(value.length); }
+      const all = new Uint8Array(n);
+      let o = 0;
+      for (const v of parts) { all.set(v, o); o += v.length; }
+      buf = all.buffer;
+    } else { buf = await res.arrayBuffer(); tick(buf.byteLength); }
+    if (buf.byteLength !== size) throw new Error(`${path} ${buf.byteLength}/${size}`);
+    if (cache) try { await cache.put(path, new Response(buf.slice(0))); } catch {}
+    return buf;
+  }
+  // Ends the worker and fails whatever waits on it; the next read starts a fresh one.
+  function ocrReset(why) {
+    const waits = [...OCR.waits.values()];
+    OCR.waits.clear();
+    if (OCR.worker) OCR.worker.terminate();
+    OCR.worker = null; OCR.ready = null;
+    for (const wt of waits) wt.rej(new Error(why));
+  }
+  // A worker the phone killed for memory sends nothing at all, so silence this long counts as a crash.
+  const OCR_SILENCE = 120000;
+  function ocrCall(msg, transfer, progress, signal) {
+    return new Promise((res, rej) => {
+      const id = ++OCR.seq;
+      let timer;
+      const alive = () => { clearTimeout(timer); timer = setTimeout(() => ocrReset("no answer"), OCR_SILENCE); };
+      const end = fn => v => { clearTimeout(timer); fn(v); };
+      OCR.waits.set(id, { res: end(res), rej: end(rej), progress: m => { alive(); if (progress) progress(m); } });
+      alive();
+      if (signal) signal.addEventListener("abort", () => { if (OCR.waits.has(id) && OCR.worker) OCR.worker.postMessage({ type: "stop", target: id }); }, { once: true });
+      OCR.worker.postMessage({ ...msg, id }, transfer || []);
+    });
+  }
+  // Loads the models once per visit (the first visit also downloads them, about 30MB).
+  function ocrBoot() {
+    if (OCR.ready) return OCR.ready;
+    const tell = msg => { for (const f of OCR.tells) f(msg); };
+    const boot = (async () => {
+      const total = OCR_FILES.reduce((a, f) => a + f[2], 0);
+      let got = 0, shown = -1;
+      const tick = n => {
+        got += n;
+        const pct = Math.min(99, Math.round(got / total * 100));
+        if (pct !== shown) { shown = pct; tell(`글자 인식 모델 준비 중… ${pct}%`); }
+      };
+      const bufs = await Promise.all(OCR_FILES.map(f => ocrFile(f[1], f[2], tick)));
+      const [det, rec, wasm] = bufs, dict = new TextDecoder().decode(bufs[3]).split("\n");
+      if (dict[dict.length - 1] === "") dict.pop();
+      tell("글자 인식 모델 여는 중…");
+      const url = URL.createObjectURL(new Blob([`(${ocrWorkerMain.toString()})();`], { type: "text/javascript" }));
+      const wk = new Worker(url);
+      OCR.worker = wk;
+      wk.onmessage = e => {
+        const m = e.data, wt = OCR.waits.get(m.id);
+        if (!wt) return;
+        if (m.progress) { wt.progress(m.progress); return; }
+        OCR.waits.delete(m.id);
+        if (m.ok) wt.res(m); else wt.rej(new Error(m.error));
+      };
+      wk.onerror = e => { if (OCR.worker === wk) ocrReset((e && e.message) || "worker"); };
+      try { await ocrCall({ type: "init", ortBase: ORT_BASE, det, rec, wasm, dict }, [det, rec, wasm]); }
+      finally { URL.revokeObjectURL(url); }
+    })();
+    OCR.ready = boot;
+    boot.catch(() => { if (OCR.ready === boot || !OCR.ready) ocrReset("boot"); });
+    return boot;
+  }
+  // one read at a time: the models answer one request after another
+  function ocrQueue(fn) { const run = OCR.queue.then(fn, fn); OCR.queue = run.catch(() => {}); return run; }
+  // One photo → its text lines top to bottom, each with the reader's confidence (0–100).
+  async function ocrPage(p, progress, signal) {
+    const c = drawPage(p, 4000000), data = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    const m = await ocrCall({ type: "read", w: c.width, h: c.height, data: data.buffer }, [data.buffer], progress, signal);
+    return m.lines;
+  }
+  // A long receipt shot in parts: when the first photo's last lines come again, in the same order, at the top of
+  // the next photo, they are kept once. The same line is rarely read twice exactly alike, so spaces are ignored and
+  // a letter may differ, but the digits must agree. Up to two cut-off lines at either photo's edge are allowed.
+  function sameLine(a, b) {
+    const x = a.replace(/\s/g, ""), y = b.replace(/\s/g, "");
+    return x === y || (x.replace(/\D/g, "") === y.replace(/\D/g, "") && P.dice(x, y) >= 0.7);
+  }
+  function joinParts(prev, next) {
+    const a = prev.map(l => l.text), b = next.map(l => l.text);
+    for (let k = Math.min(20, a.length, b.length); k > 0; k--) {
+      for (const [cutA, cutB] of k < 2 ? [[0, 0]] : [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0], [0, 2], [2, 1], [1, 2], [2, 2]]) {
+        const from = a.length - cutA - k;
+        if (from < 0 || cutB + k > b.length) continue;
+        let i = 0;
+        while (i < k && sameLine(a[from + i], b[cutB + i])) i++;
+        if (i === k) return [...prev.slice(0, a.length - cutA), ...next.slice(cutB + k)];
+      }
+    }
+    return [...prev, ...next];
+  }
+  // Reads the given photos as ONE receipt with PP-OCRv5. Resolves { r, rawText }; rejects { code }.
+  async function readWithOcr(pages, signal, progress) {
+    OCR.tells.add(progress);
+    const work = ocrQueue(async () => {
+      if (signal.aborted) throw { code: "cancelled" };
+      try { await ocrBoot(); } catch (e) { throw { code: "x_ocr_load", detail: String((e && e.message) || e) }; }
+      let lines = [];
+      for (let i = 0; i < pages.length; i++) {
+        if (signal.aborted) throw { code: "cancelled" };
+        const tag = pages.length > 1 ? `사진 ${i + 1}/${pages.length} · ` : "";
+        let got;
+        try { got = await ocrPage(pages[i], msg => progress(tag + msg), signal); }
+        catch (e) {
+          if (signal.aborted) throw { code: "cancelled" };
+          ocrReset("read failed");   // out of memory leaves the models unusable, so the next read starts fresh
+          throw { code: "x_ocr_run", detail: String((e && e.message) || e) };
+        }
+        lines = joinParts(lines, got);
+      }
+      return lines;
+    });
+    const stop = new Promise((_, rej) => signal.addEventListener("abort", () => rej({ code: "cancelled" }), { once: true }));
+    let lines;
+    try { lines = await Promise.race([work, stop]); } finally { OCR.tells.delete(progress); }
+    if (!lines.length) throw { code: "x_ocr_empty" };
+    progress("읽은 글자를 정리하는 중…");
+    return {
+      r: P.parseReceipt(lines), rawText: lines.map(l => l.text).join("\n"),
+      readBy: "PP-OCRv5로 이 폰에서 읽었어요. 읽을 때 사진을 어디로도 보내지 않았어요.",
+    };
+  }
+
+  /* ---------- scan: from a photo to a draft ---------- */
+  function photoDraft(res, pages, label) {
+    const d = draftFromParsed(res.r, res.rawText || "");
+    d.source = "ocr"; d.readBy = res.readBy; d.pages = pages; d.batchLabel = label || "";
+    if (!res.r.items.length) d.note = "품목을 찾지 못했어요. 아래 ‘인식된 글자 보기’를 참고해 품목을 직접 넣어 주세요. 옆으로 누운 사진이면 취소한 뒤 ↻로 돌려 다시 읽어 주세요.";
+    return d;
+  }
+  function readErrMsg(e) {
+    switch (e && e.code) {
+      case "x_ocr_load": return "글자 인식 모델(PP-OCRv5)을 불러오지 못했어요. 인터넷 연결을 확인하고 다시 읽어 주세요. 계속 안 되면 갤럭시 텍스트 추출로 넣어 주세요.";
+      case "x_ocr_run": return "사진에서 글자를 읽다가 멈췄어요. 다시 읽거나, 계속 안 되면 갤럭시 텍스트 추출로 넣어 주세요.";
+      case "x_ocr_empty": return "사진에서 글자를 찾지 못했어요. 영수증이 화면에 크고 반듯하게 나오게 다시 찍거나, 옆으로 누운 사진은 ↻로 돌려 주세요.";
+      default: return "일시적인 오류로 읽지 못했어요. 다시 눌러 주세요.";
+    }
+  }
+  // Reading and a batch own the scan tab until they end; starting another draft would overwrite one of the two.
+  function busyReading() {
+    if (!S.reading && !S.batch) return false;
+    toast("읽던 사진을 먼저 마치거나 그만한 뒤에 해 주세요.");
+    return true;
+  }
+  // One photo, or several photos of one long receipt
+  async function readReceipt() {
+    if (writeBlocker() || !S.pages.length || S.reading || S.batch) return;
+    hideReadErr();
+    const ctl = new AbortController(), pages = S.pages.slice();
+    S.reading = ctl; setReading(true, "준비하는 중…");
+    try {
+      const res = await readWithOcr(pages, ctl.signal, msg => { if (S.reading === ctl) setReading(true, msg); });
+      S.reading = null; setReading(false);
+      openDraft(photoDraft(res, pages, ""));
+    } catch (e) {
+      S.reading = null; setReading(false);
+      if (!e || e.code !== "cancelled") showReadErr(readErrMsg(e));
+    }
+  }
+  function stopReading() { if (S.batch) endBatch(false); else if (S.reading) S.reading.abort(); }
+
+  /* ---------- several photos = several receipts, one after another ---------- */
+  // The receipt on screen and the next one are read at the same time, so the next is usually ready.
+  function startBatch() {
+    if (writeBlocker() || S.pages.length < 2 || S.reading || S.batch) return;
+    hideReadErr();
+    S.batch = { cur: 0, jobs: S.pages.map((page, i) => ({ page, i, state: "wait", ctl: null, res: null, err: null })) };
+    renderPages(); pumpBatch(); showBatchCurrent();
+  }
+  const batchLabel = () => `영수증 ${S.batch.cur + 1}/${S.batch.jobs.length}`;
+  function pumpBatch() {
+    const b = S.batch;
+    if (!b) return;
+    for (let i = b.cur; i < b.jobs.length && i <= b.cur + 1; i++) if (b.jobs[i].state === "wait") runJob(b.jobs[i]);
+  }
+  async function runJob(j) {
+    const b = S.batch;
+    const ctl = new AbortController();
+    j.state = "reading"; j.ctl = ctl; j.err = null;
+    const onScreen = () => S.batch === b && b.jobs[b.cur] === j && j.ctl === ctl && !S.draft;
+    try {
+      j.res = await readWithOcr([j.page], ctl.signal, msg => { if (onScreen()) setReading(true, `${batchLabel()} · ${msg}`); });
+      j.state = "done";
+    } catch (e) {
+      if (e && e.code === "cancelled") return;
+      j.state = "error"; j.err = e;
+    }
+    if (onScreen()) showBatchCurrent();
+  }
+  function showBatchCurrent() {
+    const b = S.batch;
+    if (!b) return;
+    const j = b.jobs[b.cur];
+    byId("batchActs").hidden = true; hideReadErr();
+    if (j.state === "done") { setReading(false); openDraft(photoDraft(j.res, [j.page], batchLabel())); }
+    else if (j.state === "error") { setReading(false); showReadErr(`${batchLabel()}: ${readErrMsg(j.err)}`); byId("batchActs").hidden = false; }
+    else setReading(true, `${batchLabel()} 읽는 중이에요…`);
+    updateReadBtn();
+  }
+  // after the receipt on screen was saved or skipped
+  function nextInBatch() {
+    const b = S.batch;
+    if (!b) return;
+    b.cur++;
+    byId("saved").hidden = true; byId("scan-pick").hidden = false;
+    if (b.cur >= b.jobs.length) { endBatch(true); return; }
+    pumpBatch(); showBatchCurrent();
+  }
+  // finished: clear the photos; stopped early: keep only the photos not handled yet
+  function endBatch(finished) {
+    const b = S.batch;
+    S.batch = null;
+    if (b) {
+      for (const j of b.jobs) if (j.state === "reading" && j.ctl) j.ctl.abort();
+      const keep = finished ? [] : b.jobs.slice(b.cur).map(j => j.page);
+      for (const p of S.pages) if (!keep.includes(p)) URL.revokeObjectURL(p.url);
+      S.pages = keep;
+    }
+    setReading(false); byId("batchActs").hidden = true;
+    renderPages();
   }
 
   /* ---------- review: drafts ---------- */
-  const blankItem = () => ({ raw: "", name: "", spec: "", ocrName: "", ocrSpec: "", qty: 1, amount: 0, discount: 0, barcode: "", uncertain: false, productId: null, how: "", dismissed: false, notSameIds: [] });
+  const blankItem = () => ({ raw: "", name: "", spec: "", ocrName: "", ocrSpec: "", qty: 1, amount: 0, discount: 0, barcode: "", uncertain: false, productId: null, how: "", dismissed: false, notSameIds: [], category: "", memo: "" });
   const manualDraft = () => ({
     manual: true, store: "", branch: "", date: today(), dateMissing: false, time: "", total: null, receiptDiscount: 0,
     items: [blankItem()], photoIds: null, editingId: null, createdAt: null, example: false, rawText: "", note: "",
@@ -438,7 +806,7 @@
     const items = r.items.map(x => {
       const it = { ...blankItem(), raw: x.raw, name: x.name, spec: x.spec, ocrName: x.name, ocrSpec: x.spec, qty: x.qty, amount: x.amount ?? 0, discount: x.discount || 0, barcode: x.barcode || "", uncertain: !!x.uncertain };
       const m = exactMatch(it);
-      if (m) { const p = S.pById.get(m.id); it.productId = p.id; it.name = p.name; it.spec = p.spec || ""; it.how = m.how; }
+      if (m) { const p = S.pById.get(m.id); it.productId = p.id; it.name = p.name; it.spec = p.spec || ""; it.how = m.how; it.category = p.category || it.category; it.memo = p.memo || ""; }
       return it;
     });
     let store = r.store, branch = r.branch;
@@ -457,6 +825,17 @@
       note: items.length ? "" : "품목 줄을 찾지 못했어요. 아래 ‘인식된 글자 보기’를 참고해 품목을 직접 넣어 주세요.",
       rawText, photoIds: null, editingId: null, createdAt: null,
     };
+  }
+  // Receipt text from Galaxy text extraction (pasted or shared), read with the same rules as the in-app reader.
+  function parseText(text) {
+    const errEl = byId("pasteErr");
+    errEl.hidden = true;
+    const parsed = P.parseReceipt(String(text || "").split(/\r?\n/));
+    if (!parsed.lineCount) { errEl.textContent = "붙여 넣은 글자가 없어요. 갤러리 텍스트 추출에서 전체 선택 → 복사한 뒤 다시 붙여 넣어 주세요."; errEl.hidden = false; return; }
+    const d = draftFromParsed(parsed, text);
+    d.source = "text";
+    if (!parsed.items.length) d.note = "품목을 찾지 못했어요. 아래 ‘붙여 넣은 글자 보기’를 참고해 품목을 직접 넣어 주세요.";
+    openDraft(d);
   }
   function openDraft(d) {
     S.draft = d;
@@ -493,6 +872,9 @@
         <label class="mini"><span>규격</span><input data-f="spec" value="${esc(it.spec)}" placeholder="1L, 500g" autocomplete="off" enterkeyhint="next"></label>
       </div>
       <div class="ac-slot" data-k="ac"></div>
+      <label class="mini"><span>분류 <small>같은 종류끼리 묶어 찾을 때 (예: 간약, 유산균)</small></span><span class="cat-field"><input data-f="category" value="${esc(it.category || "")}" placeholder="안 넣어도 돼요" autocomplete="off" enterkeyhint="next"><button type="button" class="icon-btn cat-open" data-act="cat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
+      <div class="ac-slot" data-k="acCat"></div>
+      <label class="mini"><span>메모 <small>이 상품에 남겨 둘 내용 (예: 하루 2번 식후, 약사 추천)</small></span><textarea data-f="memo" rows="2" placeholder="안 넣어도 돼요" autocomplete="off">${esc(it.memo || "")}</textarea></label>
       <div class="it-nums">
         <label class="mini"><span>수량</span><input data-f="qty" inputmode="decimal" value="${esc(fmtQty(it.qty))}" autocomplete="off"></label>
         <label class="mini"><span>금액</span><input data-f="amount" inputmode="numeric" value="${it.amount ? esc(it.amount) : ""}" placeholder="0" autocomplete="off"></label>
@@ -509,7 +891,7 @@
     card.querySelector('[data-k="ulabel"]').textContent = unitLabel(it.spec);
     card.querySelector('[data-k="unit"]').textContent = won(u);
     const p = it.productId && S.pById.get(it.productId);
-    const why = { barcode: "바코드가 같아요", alias: "전에 같은 상품으로 고른 이름이에요" }[it.how];
+    const why = { barcode: "바코드가 같아요", alias: "전에 저장한 영수증과 같은 이름이에요" }[it.how];
     card.querySelector('[data-k="badge"]').innerHTML = p
       ? `<span class="badge known">기존 상품</span>${why ? ` <small>${why}</small> <button type="button" class="chip plain" data-act="unlink">다른 상품이에요</button>` : ""}`
       : it.name.trim() ? `<span class="badge new">새 상품으로 저장</span>` : `<span class="badge need">상품명 필요</span>`;
@@ -535,12 +917,6 @@
     card.querySelector('[data-k="alt"]').innerHTML = html;
     card.classList.toggle("ask", !!html);
   }
-  function refreshDraftHints() {
-    const el = byId("review");
-    if (!S.draft || el.hidden) return;
-    el.querySelectorAll(".it").forEach(card => { const it = S.draft.items[+card.dataset.i]; if (it) updateItemDerived(card, it); });
-    updateTotals(); updateDup();
-  }
   function updateTotals() {
     const d = S.draft, sumEl = byId("tsum"), chk = byId("tcheck");
     if (!d || !sumEl) return;
@@ -548,9 +924,10 @@
     sumEl.textContent = won(sum);
     if (d.total == null) { chk.className = "tcheck"; chk.textContent = "영수증 합계를 넣으면 품목 합계와 맞는지 확인해 드려요."; return; }
     const diff = d.total - (sum - (d.receiptDiscount || 0));
+    const tip = d.source === "ocr" ? " 아래 ‘인식된 글자 보기’와 사진을 비교해 보세요." : "";
     if (Math.abs(diff) < 1) { chk.className = "tcheck ok"; chk.textContent = "✓ 품목 합계가 영수증 합계와 맞아요."; }
-    else if (diff > 0) { chk.className = "tcheck warn"; chk.textContent = `품목 합계가 ${won(diff)} 적어요. 빠진 품목이나 잘못 읽은 금액이 있는지 확인해 주세요.`; }
-    else { chk.className = "tcheck warn"; chk.textContent = `품목 합계가 ${won(-diff)} 많아요. 할인이 빠졌거나 금액을 잘못 읽었는지 확인해 주세요.`; }
+    else if (diff > 0) { chk.className = "tcheck warn"; chk.textContent = `품목 합계가 ${won(diff)} 적어요. 빠진 품목이나 잘못 읽은 금액이 있는지 확인해 주세요.${tip}`; }
+    else { chk.className = "tcheck warn"; chk.textContent = `품목 합계가 ${won(-diff)} 많아요. 할인이 빠졌거나 금액을 잘못 읽었는지 확인해 주세요.${tip}`; }
   }
   function updateDup() {
     const d = S.draft, el = byId("dupWarn");
@@ -566,17 +943,21 @@
     if (!d) { el.hidden = true; el.innerHTML = ""; byId("scan-pick").hidden = false; return; }
     byId("scan-pick").hidden = true; byId("saved").hidden = true; el.hidden = false;
     const canSave = !d.example && S.dbState === "ready";
-    const eyebrow = d.example ? "예시 · 저장되지 않아요" : d.editingId ? "저장된 영수증 고치기" : d.manual ? "직접 입력" : "읽은 내용 확인";
+    const fromText = d.source === "text";
+    const inBatch = !!(S.batch && d.batchLabel);
+    const eyebrow = (inBatch ? d.batchLabel + " · " : "") + (d.example ? "예시 · 저장되지 않아요" : d.editingId ? "저장된 영수증 고치기" : d.manual ? "직접 입력" : fromText ? "붙여 넣은 글자 확인" : "읽은 내용 확인");
     const hint = d.example
       ? "영수증을 읽으면 이런 화면이 나와요. 틀린 곳을 고치고 저장하면 상품마다 최저가가 갱신돼요."
       : d.manual
       ? "상호와 날짜, 품목을 넣고 저장하세요. 상품명이나 상호를 치면 전에 쓴 이름이 아래에 떠요. 눌러서 고르면 같은 상품으로 묶여 최저가를 비교해요."
+      : fromText
+      ? "갤럭시가 뽑아 준 글자를 상호·날짜·품목으로 정리했어요. 틀린 곳을 고친 뒤 저장하세요. ! 표시가 뜬 품목은 기존 상품과 같은지 골라 주세요."
       : "글자 인식은 틀릴 수 있어요. 사진과 비교해 고친 뒤 저장하세요. ! 표시가 뜬 품목은 기존 상품과 같은지 골라 주세요.";
     const photos = d.editingId ? (d.photoIds || []).map(id => `<img data-photo="${esc(id)}" alt="영수증 사진" loading="lazy">`)
-      : d.example || d.manual ? [] : S.pages.map(p => `<img src="${p.url}" alt="영수증 사진" style="${rotStyle(p.rot)}">`);
+      : d.example || d.manual || fromText ? [] : (d.pages || S.pages).map(p => `<img src="${p.url}" alt="영수증 사진" style="${rotStyle(p.rot)}">`);
     el.innerHTML = `
     <div class="slip">
-      <div class="slip-head"><span class="eyebrow">${eyebrow}</span><p class="hint">${hint}</p></div>
+      <div class="slip-head"><span class="eyebrow">${eyebrow}</span><p class="hint">${hint}</p>${d.readBy ? `<p class="hint">${esc(d.readBy)}</p>` : ""}</div>
       ${d.note ? `<p class="warn">${esc(d.note)}</p>` : ""}
       <div class="fields">
         <label class="field"><span>상호</span><input data-f="store" value="${esc(d.store)}" placeholder="예: 이마트" autocomplete="off"></label>
@@ -600,12 +981,12 @@
       <p class="err" id="saveErr" role="alert" hidden></p>
       <div class="actions">
         <button type="button" class="btn primary" data-act="save" ${canSave ? "" : "disabled"}>${d.editingId ? "고친 내용 저장" : "저장"}</button>
-        ${!d.editingId && !d.example && !d.manual && S.pages.length ? `<button type="button" class="btn" data-act="reread">다시 읽기</button>` : ""}
-        <button type="button" class="btn ghost" data-act="cancel">${d.example ? "닫기" : "취소"}</button>
+        <button type="button" class="btn ghost" data-act="cancel">${d.example ? "닫기" : inBatch ? "이 영수증 건너뛰기" : "취소"}</button>
+        ${inBatch ? `<button type="button" class="btn ghost" data-act="batch-end">나머지 그만하기</button>` : ""}
       </div>
     </div>
     ${photos.length ? `<details class="card"><summary>사진 보기 (${photos.length}장)</summary><div class="photo-col">${photos.join("")}</div></details>` : ""}
-    ${d.rawText ? `<details class="card"><summary>인식된 글자 보기</summary><pre class="rawtext">${esc(d.rawText)}</pre></details>` : ""}`;
+    ${d.rawText ? `<details class="card"><summary>${fromText ? "붙여 넣은 글자 보기" : "인식된 글자 보기"}</summary><pre class="rawtext">${esc(d.rawText)}</pre></details>` : ""}`;
     el.querySelectorAll(".it").forEach(card => updateItemDerived(card, d.items[+card.dataset.i]));
     updateTotals(); updateDup();
     hydratePhotos(el);
@@ -654,10 +1035,44 @@
     const names = field === "store" ? acNames(d.store, storeNames()) : acNames(d.branch, branchNames(d.store));
     slot.innerHTML = acHtml(names.map(n => ({ kind: field, val: n, html: `<b>${esc(n)}</b>` })));
   }
+  // Categories the user has given products, most used first
+  function allCategories() {
+    const m = new Map();
+    for (const p of S.products) {
+      const c = (p.category || "").trim();
+      if (!c) continue;
+      const e = m.get(normName(c));
+      if (e) e.n++; else m.set(normName(c), { c, n: 1 });
+    }
+    return [...m.values()].sort((a, b) => b.n - a.n || a.c.localeCompare(b.c, "ko")).map(x => x.c);
+  }
+  // all: every registered category (the ▾ button); otherwise the ones matching what is typed
+  const catOpts = (names, kind) => acHtml(names.map(n => ({ kind, val: n, html: `<b>${esc(n)}</b>` })));
+  function showCatAc(card, it, all) {
+    const slot = card.querySelector('[data-k="acCat"]');
+    slot.innerHTML = catOpts(all ? allCategories() : acNames(it.category || "", allCategories()), "category");
+    slot.dataset.all = all ? "1" : "0";
+  }
+  // the category box in a product's details (품목 탭) works the same way
+  const pcatSlot = inp => inp.closest(".pedit").querySelector(".ac-slot");
+  function showPcatAc(inp, all) {
+    const slot = pcatSlot(inp);
+    slot.innerHTML = catOpts(all ? allCategories() : acNames(inp.value, allCategories()), "pcat");
+    slot.dataset.all = all ? "1" : "0";
+  }
+  // shows the product's category and memo in a card after it is linked to a product
+  function setCategoryField(card, it) {
+    const ce = card.querySelector('[data-f="category"]'), me = card.querySelector('[data-f="memo"]');
+    if (ce) ce.value = it.category || "";
+    if (me) me.value = it.memo || "";
+  }
   function linkProduct(card, it, p) {
     it.productId = p.id; it.name = p.name; it.spec = p.spec || ""; it.how = "pick"; it.dismissed = false;
+    if (p.category) it.category = p.category;
+    if (p.memo) it.memo = p.memo;
     card.querySelector('[data-f="name"]').value = it.name;
     card.querySelector('[data-f="spec"]').value = it.spec;
+    setCategoryField(card, it);
     card.querySelector('[data-k="ac"]').innerHTML = "";
     updateItemDerived(card, it);
     updateTotals();
@@ -676,8 +1091,12 @@
         it[f] = t.value;
         const k = S.byKey.get(pkey(it.name, it.spec));
         it.productId = k || null; it.how = k ? "same" : ""; it.dismissed = false;
+        if (k && !it.category && S.pById.get(k).category) { it.category = S.pById.get(k).category; setCategoryField(card, it); }
+        if (k && !it.memo && S.pById.get(k).memo) { it.memo = S.pById.get(k).memo; setCategoryField(card, it); }
         if (f === "name") showProductAc(card, it);
       }
+      else if (f === "category") { it.category = t.value; showCatAc(card, it); }
+      else if (f === "memo") it.memo = t.value;
       else if (f === "qty") it.qty = num(t.value) ?? 0;
       else if (f === "amount") it.amount = int(t.value) ?? 0;
       else if (f === "discount") it.discount = Math.abs(int(t.value) ?? 0);
@@ -692,6 +1111,7 @@
     const t = e.target, d = S.draft, f = t.dataset && t.dataset.f;
     if (!d || !f) return;
     if (f === "name") { const card = t.closest(".it"); const it = d.items[+card.dataset.i]; if (it) showProductAc(card, it); }
+    else if (f === "category") { const card = t.closest(".it"); const it = d.items[+card.dataset.i]; if (it) showCatAc(card, it); }
     else if (f === "store" || f === "branch") showHeadAc(f);
   });
   review.addEventListener("focusout", e => {
@@ -706,6 +1126,9 @@
         card.querySelector('[data-k="ac"]').innerHTML = "";
         const it = S.draft.items[+card.dataset.i];
         if (it) updateItemDerived(card, it);
+      } else if (f === "category") {
+        const card = t.closest(".it");
+        if (card && card.isConnected) card.querySelector('[data-k="acCat"]').innerHTML = "";
       } else if (f === "store" || f === "branch") {
         const slot = byId("acHead");
         if (slot && !(a && (a.dataset.f === "store" || a.dataset.f === "branch"))) slot.innerHTML = "";
@@ -713,13 +1136,28 @@
     }, 180);
   });
   // keep the field focused while a suggestion is tapped
-  const keepFocus = e => { if (e.target.closest && e.target.closest(".ac-opt")) e.preventDefault(); };
+  const keepFocus = e => { if (e.target.closest && e.target.closest(".ac-opt, .cat-open")) e.preventDefault(); };
   review.addEventListener("pointerdown", keepFocus);
   review.addEventListener("mousedown", keepFocus);
+  const itemList = byId("itemList");
+  const isPcat = el => el && el.id && el.id.startsWith("pe-cat-");
+  itemList.addEventListener("input", e => { if (isPcat(e.target)) showPcatAc(e.target, false); });
+  itemList.addEventListener("focusin", e => { if (isPcat(e.target)) showPcatAc(e.target, false); });
+  itemList.addEventListener("focusout", e => {
+    const t = e.target;
+    if (!isPcat(t)) return;
+    setTimeout(() => {
+      const a = document.activeElement;
+      if ((a && a.closest && a.closest(".ac")) || !t.isConnected) return;
+      pcatSlot(t).innerHTML = "";
+    }, 180);
+  });
+  itemList.addEventListener("pointerdown", keepFocus);
+  itemList.addEventListener("mousedown", keepFocus);
   review.addEventListener("keydown", e => {
     if (e.key === "Escape") {
       const card = e.target.closest && e.target.closest(".it");
-      if (card) card.querySelector('[data-k="ac"]').innerHTML = "";
+      if (card) { card.querySelector('[data-k="ac"]').innerHTML = ""; card.querySelector('[data-k="acCat"]').innerHTML = ""; }
       const head = byId("acHead");
       if (head) head.innerHTML = "";
     }
@@ -737,18 +1175,21 @@
     if (!items.length) problems.push("품목이 하나도 없어요.");
     if (items.some(it => !it.name.trim())) problems.push("상품명이 빈 품목이 있어요.");
     if (items.some(it => !(it.qty > 0))) problems.push("수량이 0인 품목이 있어요.");
+    if (items.some(it => (it.discount || 0) > (it.amount || 0))) problems.push("할인이 금액보다 큰 품목이 있어요. 할인 칸을 확인해 주세요.");
     if (problems.length) { errEl.textContent = problems.join(" "); errEl.hidden = false; return; }
     errEl.hidden = true;
     const label = btn.textContent;
-    btn.disabled = true;
+    btn.disabled = true; S.saving = true;
     const prevStats = computeStats(d.editingId), now = nowIso();
+    let lost = 0;
     try {
       const photos = [];
-      if (!d.editingId && !d.manual && S.pages.length) {
+      const ownPages = d.pages || S.pages;
+      if (!d.editingId && !d.manual && d.source !== "text" && ownPages.length) {
         btn.textContent = "사진 줄이는 중…";
-        for (const p of S.pages) {
+        for (const p of ownPages) {
           try { photos.push({ id: uid(), blob: await canvasBlob(drawPage(p, 1500000), 0.8), type: "image/jpeg", createdAt: now }); }
-          catch { /* the receipt still saves without this photo */ }
+          catch { lost++; /* the receipt still saves without this photo */ }
         }
       }
       const fresh = new Map(), touched = new Map(), outItems = [];
@@ -763,10 +1204,13 @@
       };
       for (const it of items) {
         const name = it.name.trim(), spec = it.spec.trim(), key = pkey(name, spec), alias = normName(it.raw);
+        const cat = (it.category || "").trim(), memo = (it.memo || "").trim();
         let pid = (it.productId && S.pById.has(it.productId)) ? it.productId : S.byKey.get(key);
         if (!pid) {
           let np = fresh.get(key);
-          if (!np) { np = { id: uid(), name, spec, aliases: [], barcodes: [], notSame: [], createdAt: now, updatedAt: now }; fresh.set(key, np); }
+          if (!np) { np = { id: uid(), name, spec, category: cat, memo, aliases: [], barcodes: [], notSame: [], createdAt: now, updatedAt: now }; fresh.set(key, np); }
+          if (cat && !np.category) np.category = cat;
+          if (memo && !np.memo) np.memo = memo;
           addTo(np.aliases, alias); addTo(np.barcodes, it.barcode);
           // "다른 상품이에요": remember the pair so it is not flagged as similar again
           for (const o of it.dismissed ? (it.notSameIds || []) : []) {
@@ -780,6 +1224,9 @@
           const t = touch(pid);
           if (addTo(t.rec.aliases, alias)) t.changed = true;
           if (addTo(t.rec.barcodes, it.barcode)) t.changed = true;
+          // a category typed here is the product's category from now on (an empty box changes nothing)
+          if (cat && cat !== (t.rec.category || "")) { t.rec.category = cat; t.changed = true; }
+          if (memo && memo !== (t.rec.memo || "")) { t.rec.memo = memo; t.changed = true; }
         }
         const amount = it.amount || 0, discount = it.discount || 0;
         outItems.push({ raw: it.raw.trim(), productId: pid, name, spec, qty: it.qty, amount, discount, paid: amount - discount, barcode: it.barcode || "" });
@@ -801,13 +1248,12 @@
       await reload();
       renderStats(); renderReminder();
       showSaved(body, prevStats, !!d.editingId, [...fresh.values()].map(p => p.id));
+      if (lost) toast(`영수증은 저장했지만 사진 ${lost}장은 저장하지 못했어요.`);
     } catch (e) {
       btn.disabled = false; btn.textContent = label;
-      errEl.textContent = e && e.name === "QuotaExceededError"
-        ? "폰 저장 공간이 부족해 저장하지 못했어요. 오래된 영수증을 지우거나 백업한 뒤 정리해 주세요."
-        : "저장하지 못했어요. 다시 눌러 주세요.";
+      errEl.textContent = dbErrMsg(e);
       errEl.hidden = false;
-    }
+    } finally { S.saving = false; }
   }
   function requestPersist() {
     if (LS.get("persistAsked", false) || !(navigator.storage && navigator.storage.persist)) return;
@@ -823,22 +1269,28 @@
       else if (u > s.min.unit + 0.5) worse.push({ it, u, m: s.min });
     }
     const similarNew = newIds.filter(id => (S.similar.get(id) || []).length).length;
+    const fromText = S.draft && S.draft.source === "text";
+    const label = S.draft && S.draft.batchLabel, inBatch = !!(S.batch && label && !wasEdit);
+    const more = inBatch && S.batch.cur + 1 < S.batch.jobs.length, nextNo = inBatch ? `${S.batch.cur + 2}/${S.batch.jobs.length}` : "";
     S.draft = null;
     review.hidden = true; review.innerHTML = "";
-    if (!wasEdit) clearPages();
+    if (!wasEdit) { if (fromText) byId("pasteText").value = ""; else if (!inBatch) clearPages(); }
+    if (inBatch && !more) endBatch(true);
     byId("scan-pick").hidden = true;
     const li = (x, extra) => `<li><b>${esc(x.it.name)}</b> ${esc(x.it.spec)} ${won(x.u)} <span class="hint">${extra}</span></li>`;
     const el = byId("saved");
     el.hidden = false;
     el.innerHTML = `<div class="card saved">
-      <div><span class="eyebrow">${wasEdit ? "고친 내용을 저장했어요" : "저장했어요"}</span>
+      <div><span class="eyebrow">${inBatch ? label + " · " : ""}${wasEdit ? "고친 내용을 저장했어요" : "저장했어요"}</span>
       <h2>${esc(storeName(rc))} · ${fmtDate(rc.date)} · 품목 ${rc.items.length}개</h2></div>
       ${better.length ? `<div><h3 class="good">최저가 갱신 ${better.length}개</h3><ul>${better.map(x => li(x, `이전 최저 ${won(x.m.unit)} · ${esc(where(x.m))}`)).join("")}</ul></div>` : ""}
       ${worse.length ? `<div><h3 class="bad">전에 더 싸게 산 품목 ${worse.length}개</h3><ul>${worse.map(x => li(x, `최저 ${won(x.m.unit)} · ${esc(where(x.m))} (+${won(x.u - x.m.unit)})`)).join("")}</ul></div>` : ""}
       ${first.length ? `<p class="hint">처음 기록한 상품 ${first.length}개</p>` : ""}
       ${similarNew ? `<p class="warn">새로 저장한 상품 중 ${similarNew}개는 비슷한 상품이 이미 있어요. 품목 탭에서 <span class="bang-sm" aria-hidden="true">!</span> 표시를 눌러 같은 상품이면 합칠 수 있어요.</p>` : ""}
       ${!better.length && !worse.length && !first.length ? `<p class="hint">모든 품목이 지금까지의 최저가와 같아요.</p>` : ""}
-      <div class="actions"><button type="button" class="btn primary" data-act="next">${wasEdit ? "스캔으로" : "다음 영수증"}</button><button type="button" class="btn" data-act="goto-items">품목 보기</button></div>
+      <div class="actions">${more
+        ? `<button type="button" class="btn primary" data-act="batch-next">다음 영수증 보기 (${nextNo})</button><button type="button" class="btn ghost" data-act="batch-end">나머지 그만하기</button>`
+        : `<button type="button" class="btn primary" data-act="next">${wasEdit ? "스캔으로" : "다음 영수증"}</button><button type="button" class="btn" data-act="goto-items">품목 보기</button>`}</div>
     </div>`;
     window.scrollTo(0, 0);
   }
@@ -883,7 +1335,10 @@
           <label class="mini"><span>상품명</span><input id="pe-name-${esc(p.id)}" value="${esc(p.name)}" autocomplete="off"></label>
           <label class="mini"><span>규격</span><input id="pe-spec-${esc(p.id)}" value="${esc(p.spec || "")}" autocomplete="off"></label>
         </div>
-        <div class="actions"><button type="button" class="btn small" data-act="save-p" data-id="${esc(p.id)}">이름 바꾸기</button></div>
+        <label class="mini"><span>분류 (예: 간약, 유산균)</span><span class="cat-field"><input id="pe-cat-${esc(p.id)}" value="${esc(p.category || "")}" placeholder="분류 없음" autocomplete="off"><button type="button" class="icon-btn cat-open" data-act="pcat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
+        <div class="ac-slot"></div>
+        <label class="mini"><span>메모</span><textarea id="pe-memo-${esc(p.id)}" rows="2" placeholder="메모 없음" autocomplete="off">${esc(p.memo || "")}</textarea></label>
+        <div class="actions"><button type="button" class="btn small" data-act="save-p" data-id="${esc(p.id)}">이름·분류·메모 저장</button></div>
         ${others ? `<div class="merge">
           <label class="mini"><span>다른 상품과 합치기 (이 상품 기록이 고른 상품으로 옮겨가요)</span><select id="pm-${esc(p.id)}" data-merge="${esc(p.id)}"><option value="">합칠 상품 고르기</option>${others}</select></label>
           <button type="button" class="btn small" data-act="merge-sel" data-id="${esc(p.id)}">합치기</button>
@@ -900,13 +1355,31 @@
     for (const p of S.products) { const s = S.stats.get(p.id); if (s) list.push({ p, s }); }
     if (!list.length) { el.innerHTML = emptyItemsHtml(); return; }
     const qRaw = byId("q").value.trim(), q = normName(qRaw);
-    if (q) list = list.filter(({ p }) => normName((p.name || "") + (p.spec || "")).includes(q) || (p.aliases || []).some(a => a.includes(q)));
+    // category buttons: 전체 · each category with its product count · 분류 없음
+    const cats = new Map();
+    let none = 0;
+    for (const { p } of list) {
+      const c = (p.category || "").trim();
+      if (!c) { none++; continue; }
+      const e = cats.get(normName(c));
+      if (e) e.n++; else cats.set(normName(c), { c, n: 1 });
+    }
+    const catList = [...cats.entries()].sort((a, b) => a[1].c.localeCompare(b[1].c, "ko"));
+    if (S.cat && S.cat !== NO_CAT && !cats.has(S.cat)) S.cat = "";
+    const chips = byId("catChips");
+    chips.hidden = !cats.size;
+    chips.innerHTML = [["", "전체", list.length], ...catList.map(([k, v]) => [k, v.c, v.n]), ...(none && cats.size ? [[NO_CAT, "분류 없음", none]] : [])]
+      .map(([k, label, n]) => `<button type="button" class="cat-chip" data-act="cat" data-cat="${esc(k)}" aria-pressed="${S.cat === k}">${esc(label)} <span>${n}</span></button>`).join("");
+    if (S.cat === NO_CAT) list = list.filter(({ p }) => !(p.category || "").trim());
+    else if (S.cat) list = list.filter(({ p }) => normName(p.category) === S.cat);
+    if (q) list = list.filter(({ p }) => normName((p.name || "") + (p.spec || "")).includes(q) || normName(p.category).includes(q) || normName(p.memo).includes(q) || (p.aliases || []).some(a => a.includes(q)));
     const sort = byId("sort").value, lastKey = x => x.s.last.date + x.s.last.time;
+    const byRecent = (a, b) => lastKey(b).localeCompare(lastKey(a));
     list.sort(sort === "name" ? (a, b) => (a.p.name || "").localeCompare(b.p.name || "", "ko")
-      : sort === "count" ? (a, b) => b.s.buys.length - a.s.buys.length || lastKey(b).localeCompare(lastKey(a))
-      : (a, b) => lastKey(b).localeCompare(lastKey(a)));
-    if (!list.length) { el.innerHTML = `<div class="empty"><p>‘${esc(qRaw)}’와 맞는 상품이 없어요.</p></div>`; return; }
-    el.innerHTML = `<div class="plist">${list.map(({ p, s }) => {
+      : sort === "count" ? (a, b) => b.s.buys.length - a.s.buys.length || byRecent(a, b)
+      : byRecent);
+    if (!list.length) { el.innerHTML = `<div class="empty"><p>${qRaw ? `‘${esc(qRaw)}’와 맞는 상품이 없어요.` : "이 분류에 해당하는 상품이 없어요."}</p></div>`; return; }
+    const row = ({ p, s }) => {
       const open = S.openP === p.id, m = s.min, l = s.last, up = l.unit - m.unit;
       const per = unitLabel(p.spec) === "100g당" ? `<span class="per">100g당</span>` : "";
       const sim = (S.similar.get(p.id) || []).length;
@@ -914,23 +1387,37 @@
         <button type="button" class="prow" data-act="toggle-p" data-id="${esc(p.id)}" aria-expanded="${open}">
           <span class="pname">${esc(p.name)}${p.spec ? `<small>${esc(p.spec)}</small>` : ""}${sim ? `<span class="bang-sm" title="비슷한 상품이 따로 있어요">!</span>` : ""}</span>
           <span class="pmin"><span class="lbl">최저</span> <em>${won(m.unit)}</em>${per}</span>
-          <span class="pmeta"><span>${fmtDate(m.date, true)} · ${esc(storeName(m))}</span><span>최근 ${won(l.unit)}${up > 0.5 ? ` <b class="bad">+${won(up)}</b>` : ""}</span><span>${s.buys.length}회 구매</span>${sim ? `<span class="bad">비슷한 상품 ${sim}개 확인</span>` : ""}</span>
+          <span class="pmeta">${p.category ? `<span class="cat-tag">${esc(p.category)}</span>` : ""}<span>${fmtDate(m.date, true)} · ${esc(storeName(m))}</span><span>최근 ${won(l.unit)}${up > 0.5 ? ` <b class="bad">+${won(up)}</b>` : ""}</span><span>${s.buys.length}회 구매</span>${sim ? `<span class="bad">비슷한 상품 ${sim}개 확인</span>` : ""}</span>
+          ${p.memo ? `<span class="memo-line">메모 · ${esc(p.memo)}</span>` : ""}
         </button>
         ${open ? productDetailHtml(p, s) : ""}
       </div>`;
-    }).join("")}</div>`;
+    };
+    if (sort === "cat") {
+      // 분류별: one block per category, 분류 없음 last
+      const groups = new Map();
+      for (const x of list) {
+        const c = (x.p.category || "").trim(), k = c ? normName(c) : NO_CAT;
+        if (!groups.has(k)) groups.set(k, { c: c || "분류 없음", items: [] });
+        groups.get(k).items.push(x);
+      }
+      const keys = [...groups.keys()].sort((a, b) => a === NO_CAT ? 1 : b === NO_CAT ? -1 : groups.get(a).c.localeCompare(groups.get(b).c, "ko"));
+      el.innerHTML = keys.map(k => { const g = groups.get(k); return `<h3 class="group-head">${esc(g.c)} <span>${g.items.length}개</span></h3><div class="plist">${g.items.map(row).join("")}</div>`; }).join("");
+    } else el.innerHTML = `<div class="plist">${list.map(row).join("")}</div>`;
   }
+  const NO_CAT = "__none__";
   async function saveProduct(id, btn) {
     const p = S.pById.get(id);
     if (!p) return;
     const name = byId("pe-name-" + id).value.trim(), spec = byId("pe-spec-" + id).value.trim(), err = byId("pe-err-" + id);
+    const category = byId("pe-cat-" + id).value.trim(), memo = byId("pe-memo-" + id).value.trim();
     if (!name) { err.textContent = "상품명을 넣어 주세요."; err.hidden = false; return; }
     const other = S.byKey.get(pkey(name, spec));
     if (other && other !== id) { err.textContent = "같은 이름과 규격의 상품이 이미 있어요. ‘다른 상품과 합치기’로 하나로 묶어 주세요."; err.hidden = false; return; }
     btn.disabled = true;
     try {
-      await DB.write(["products"], o => o.products.put({ ...p, name, spec, updatedAt: nowIso() }));
-      await reload(); renderAll(); toast("상품 이름을 바꿨어요.");
+      await DB.write(["products"], o => o.products.put({ ...p, name, spec, category, memo, updatedAt: nowIso() }));
+      await reload(); renderAll(); toast("상품 이름·분류·메모를 저장했어요.");
     } catch { btn.disabled = false; err.textContent = "바꾸지 못했어요. 다시 눌러 주세요."; err.hidden = false; }
   }
   // Moves every purchase of src onto dst and removes src.
@@ -947,7 +1434,7 @@
           if (!(r.items || []).some(it => it.productId === srcId)) continue;
           o.receipts.put({ ...r, items: r.items.map(it => it.productId === srcId ? { ...it, productId: dstId } : it), updatedAt: now });
         }
-        o.products.put({ ...dst, aliases: uni(dst.aliases, src.aliases), barcodes: uni(dst.barcodes, src.barcodes), notSame: uni(dst.notSame, src.notSame).filter(x => x !== srcId && x !== dstId), updatedAt: now });
+        o.products.put({ ...dst, category: dst.category || src.category || "", memo: [dst.memo, src.memo].filter(Boolean).filter((v, i, a) => a.indexOf(v) === i).join(" / "), aliases: uni(dst.aliases, src.aliases), barcodes: uni(dst.barcodes, src.barcodes), notSame: uni(dst.notSame, src.notSame).filter(x => x !== srcId && x !== dstId), updatedAt: now });
         o.products.delete(srcId);
       });
       S.openP = dstId;
@@ -979,6 +1466,7 @@
   function hydratePhotos(root) {
     if (S.dbState !== "ready") return;
     root.querySelectorAll("img[data-photo]:not([src])").forEach(img => {
+      img.onerror = () => { img.classList.add("missing"); img.alt = "사진 없음"; };
       photoUrl(img.dataset.photo).then(u => { if (u) img.src = u; else { img.classList.add("missing"); img.alt = "사진 없음"; } }).catch(() => img.classList.add("missing"));
     });
   }
@@ -1028,7 +1516,7 @@
       return {
         ...blankItem(), raw: it.raw || "", name: p ? (p.name || "") : (it.name || ""), spec: p ? (p.spec || "") : (it.spec || ""),
         ocrName: it.name || "", ocrSpec: it.spec || "", qty: it.qty || 1, amount: it.amount || 0, discount: it.discount || 0,
-        barcode: it.barcode || "", productId: p ? p.id : null, how: p ? "same" : "",
+        barcode: it.barcode || "", productId: p ? p.id : null, how: p ? "same" : "", category: p ? (p.category || "") : "", memo: p ? (p.memo || "") : "",
       };
     });
     openDraft({
@@ -1149,7 +1637,7 @@
         if (same && same !== p.id) {
           remap.set(p.id, same);
           const base = putP.get(same) || exP.get(same);
-          putP.set(same, { ...base, aliases: uni(base.aliases, p.aliases), barcodes: uni(base.barcodes, p.barcodes) });
+          putP.set(same, { ...base, category: base.category || p.category || "", memo: base.memo || p.memo || "", aliases: uni(base.aliases, p.aliases), barcodes: uni(base.barcodes, p.barcodes) });
           continue;
         }
         putP.set(p.id, { aliases: [], barcodes: [], notSame: [], ...p });
@@ -1187,11 +1675,11 @@
     if (S.dbState !== "ready") return;
     if (!S.receipts.length) { toast("내보낼 영수증이 아직 없어요."); return; }
     const cell = v => { const s = v == null ? "" : String(v); return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-    const rows = [["날짜", "시각", "상호", "지점", "영수증 품목명", "상품명", "규격", "수량", "금액", "할인", "실결제", "개당 가격"]];
+    const rows = [["날짜", "시각", "상호", "지점", "영수증 품목명", "상품명", "규격", "분류", "수량", "금액", "할인", "실결제", "개당 가격", "메모"]];
     const list = [...S.receipts].sort((a, b) => ((a.date || "") + (a.time || "")).localeCompare((b.date || "") + (b.time || "")));
     for (const r of list) for (const it of r.items || []) {
       const p = S.pById.get(it.productId);
-      rows.push([r.date, r.time, r.store, r.branch, it.raw, p ? p.name : it.name, p ? p.spec : it.spec, fmtQty(it.qty), it.amount, it.discount, it.paid, Math.round(unitOf(it))]);
+      rows.push([r.date, r.time, r.store, r.branch, it.raw, p ? p.name : it.name, p ? p.spec : it.spec, p ? (p.category || "") : "", fmtQty(it.qty), it.amount, it.discount, it.paid, Math.round(unitOf(it)), p ? (p.memo || "") : ""]);
     }
     downloadBlob(new Blob(["﻿" + rows.map(r => r.map(cell).join(",")).join("\r\n")], { type: "text/csv" }), `영수증품목_${today().replace(/-/g, "")}.csv`);
     toast("CSV 파일을 저장했어요.");
@@ -1212,7 +1700,7 @@
     const el = byId("storageInfo"), btn = byId("persistBtn");
     const rows = [["영수증", `${S.receipts.length.toLocaleString("ko-KR")}장`], ["상품", `${[...S.stats.keys()].filter(id => S.pById.has(id)).length.toLocaleString("ko-KR")}개`]];
     let persisted = null;
-    try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); rows.push(["사용 중", `${mb(e.usage || 0)} (한글 인식 데이터 포함)`]); } } catch {}
+    try { if (navigator.storage && navigator.storage.estimate) { const e = await navigator.storage.estimate(); rows.push(["사용 중", `${mb(e.usage || 0)} (글자 인식 모델 포함)`]); } } catch {}
     try { if (navigator.storage && navigator.storage.persisted) persisted = await navigator.storage.persisted(); } catch {}
     if (persisted != null) rows.push(["보관", persisted ? "계속 보관 (공간이 부족해도 브라우저가 지우지 않아요)" : "보통 (공간이 부족하면 브라우저가 지울 수 있어요)"]);
     el.innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
@@ -1226,6 +1714,8 @@
     const t = e.target.closest("[data-act]");
     if (!t || t.disabled) return;
     const act = t.dataset.act, id = t.dataset.id, i = +t.dataset.i, d = S.draft;
+    if (S.saving && act !== "tab") return;   // the receipt being saved must stay as it is until that ends
+    if (["demo", "manual", "paste-parse", "paste-clip", "edit-r"].includes(act) && busyReading()) return;
     const card = t.closest(".it"), it = card && d ? d.items[+card.dataset.i] : null;
     switch (act) {
       case "tab": setTab(t.dataset.tab); break;
@@ -1233,9 +1723,39 @@
       case "pg-right": if (i < S.pages.length - 1) { [S.pages[i + 1], S.pages[i]] = [S.pages[i], S.pages[i + 1]]; renderPages(); } break;
       case "pg-rot": if (S.pages[i]) { S.pages[i].rot = (S.pages[i].rot + 90) % 360; renderPages(); } break;
       case "pg-del": if (S.pages[i]) { URL.revokeObjectURL(S.pages[i].url); S.pages.splice(i, 1); renderPages(); } break;
-      case "read": readReceipt(); break;
+      case "read":
+        if (S.pages.length > 1 && !byId("oneReceiptChk").checked) startBatch();
+        else readReceipt();
+        break;
+      case "batch-retry": { const j = S.batch && S.batch.jobs[S.batch.cur]; if (j) { j.state = "wait"; pumpBatch(); showBatchCurrent(); } break; }
+      case "batch-skip": nextInBatch(); break;
+      case "batch-next": nextInBatch(); break;
+      case "batch-end":
+        // from the "saved" card the receipt on screen is already done, so it is not kept
+        if (S.batch && !byId("saved").hidden) S.batch.cur++;
+        if (S.draft) { S.draft = null; renderReview(); }
+        byId("saved").hidden = true; byId("scan-pick").hidden = false;
+        endBatch(false);
+        break;
       case "stop": stopReading(); break;
       case "demo": openDraft(exampleDraft()); break;
+      case "paste-parse": {
+        const tx = byId("pasteText").value;
+        if (!tx.trim()) { const er = byId("pasteErr"); er.textContent = "붙여 넣은 글자가 없어요. 갤러리 텍스트 추출에서 전체 선택 → 복사한 뒤 칸에 붙여 넣어 주세요."; er.hidden = false; break; }
+        parseText(tx);
+        break;
+      }
+      case "paste-clip":
+        navigator.clipboard.readText().then(tx => {
+          byId("pasteText").value = tx;
+          if (tx.trim()) parseText(tx);
+          else { const er = byId("pasteErr"); er.textContent = "복사된 글자가 없어요. 갤러리 텍스트 추출에서 전체 선택 → 복사를 먼저 해 주세요."; er.hidden = false; }
+        }).catch(() => {
+          const er = byId("pasteErr");
+          er.textContent = "브라우저가 복사한 글자를 읽지 못하게 막았어요. 칸을 길게 눌러 붙여넣기를 해 주세요.";
+          er.hidden = false;
+        });
+        break;
       case "manual": {
         if (S.dbState !== "ready") break;
         openDraft(manualDraft());
@@ -1251,14 +1771,39 @@
         if (last) last.querySelector('[data-f="name"]').focus();
         break;
       }
+      case "cat-all": if (card && it) {
+        const slot = card.querySelector('[data-k="acCat"]');
+        if (slot.dataset.all === "1" && slot.innerHTML) { slot.innerHTML = ""; slot.dataset.all = "0"; break; }
+        if (!allCategories().length) { toast("아직 등록된 분류가 없어요. 칸에 새로 써 넣으세요."); break; }
+        showCatAc(card, it, true);
+      } break;
+      case "pcat-all": {
+        const pe = t.closest(".pedit"), inp = pe && pe.querySelector('input[id^="pe-cat-"]');
+        if (!inp) break;
+        const slot = pcatSlot(inp);
+        if (slot.dataset.all === "1" && slot.innerHTML) { slot.innerHTML = ""; slot.dataset.all = "0"; break; }
+        if (!allCategories().length) { toast("아직 등록된 분류가 없어요. 칸에 새로 써 넣으세요."); break; }
+        showPcatAc(inp, true);
+        break;
+      }
       case "ac-pick": {
-        if (!d) break;
         const kind = t.dataset.kind, val = t.dataset.val;
+        if (kind === "pcat") {
+          const pe = t.closest(".pedit"), inp = pe && pe.querySelector('input[id^="pe-cat-"]');
+          if (inp) { inp.value = val; pcatSlot(inp).innerHTML = ""; }
+          break;
+        }
+        if (!d) break;
         if (kind === "product" && card && it) {
           const p = S.pById.get(val);
           if (!p) break;
           linkProduct(card, it, p);
           const next = card.querySelector('[data-f="amount"]');
+          if (next) next.focus();
+        } else if (kind === "category" && card && it) {
+          it.category = val; setCategoryField(card, it);
+          card.querySelector('[data-k="acCat"]').innerHTML = "";
+          const next = card.querySelector('[data-f="qty"]');
           if (next) next.focus();
         } else if (kind === "store" || kind === "branch") {
           d[kind] = val;
@@ -1280,11 +1825,14 @@
         updateItemDerived(card, it);
       } break;
       case "save": saveDraft(t); break;
-      case "reread": S.draft = null; renderReview(); readReceipt(); break;
-      case "cancel": closeDraft(); break;
+      case "cancel":
+        if (S.batch && S.draft && S.draft.batchLabel) { S.draft = null; renderReview(); nextInBatch(); }
+        else closeDraft();
+        break;
       case "next": byId("saved").hidden = true; byId("scan-pick").hidden = false; break;
       case "goto-items": byId("saved").hidden = true; byId("scan-pick").hidden = false; setTab("items"); break;
       case "toggle-p": S.openP = S.openP === id ? null : id; renderItems(); break;
+      case "cat": S.cat = S.cat === t.dataset.cat ? "" : t.dataset.cat; LS.set("cat", S.cat); S.openP = null; renderItems(); break;
       case "save-p": saveProduct(id, t); break;
       case "merge": mergeProducts(t.dataset.src, t.dataset.dst, t); break;
       case "merge-sel": {
@@ -1321,6 +1869,7 @@
     const t = e.target;
     if (t.id === "camIn" || t.id === "fileIn") { const fs = [...t.files]; t.value = ""; if (fs.length) addFiles(fs); }
     else if (t.id === "bkFile") { const f = t.files[0]; t.value = ""; if (f) importBackup(f); }
+    else if (t.id === "oneReceiptChk") updateReadBtn();
     else if (t.id === "sort") { LS.set("sort", t.value); renderItems(); }
     else if (t.dataset && t.dataset.merge) {
       S.confirm = null;

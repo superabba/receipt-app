@@ -84,6 +84,8 @@ h1{font-family:var(--font-display);font-weight:400;font-size:1.5rem;letter-spaci
 .icon-btn[disabled]{opacity:.35;cursor:default}
 .chip{appearance:none;border:1px dashed var(--accent);color:var(--accent);background:transparent;border-radius:999px;padding:3px 10px;font:inherit;font-size:.82rem;cursor:pointer;margin:2px 6px 2px 0;text-align:left}
 input:not([type]),input[type=text],input[type=search],input[type=date],input[type=time],select{width:100%;min-width:0;font:inherit;font-size:16px;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:44px}
+textarea{display:block;width:100%;min-width:0;font:inherit;font-size:16px;line-height:1.5;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px;resize:vertical}
+textarea:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent)}
 input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:0;border-color:var(--accent)}
 input::placeholder{color:var(--muted);opacity:.75}
 .actions{display:flex;flex-wrap:wrap;gap:8px}
@@ -148,12 +150,25 @@ input::placeholder{color:var(--muted);opacity:.75}
 .it.ask{border-color:var(--warn-ink)}
 /* suggestions that open under a field while typing */
 .ac-slot:empty{display:none}
+.memo-line{grid-column:1/-1;min-width:0;font-size:.82rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cat-field{display:flex;gap:6px;align-items:stretch;min-width:0}
+.cat-field input{flex:1;min-width:0}
+.cat-field .cat-open{width:44px;height:auto;min-height:44px;font-size:1rem}
 .ac{list-style:none;margin:0;padding:4px;border:1px solid var(--accent);border-radius:8px;background:var(--paper);display:grid;gap:2px;box-shadow:0 6px 16px var(--shadow)}
 .ac-opt{appearance:none;width:100%;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;text-align:left;border:0;background:none;color:var(--ink);font:inherit;padding:10px;border-radius:6px;cursor:pointer;min-height:44px}
 .ac-opt:focus-visible{background:var(--soft)}
 @media (hover:hover){.ac-opt:hover{background:var(--soft)}}
 .ac-opt span{color:var(--muted);font-size:.86rem}
 .ac-opt small{margin-left:auto;color:var(--muted);font-size:.8rem;font-variant-numeric:tabular-nums}
+/* categories */
+.cat-chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;margin-top:-6px}
+.cat-chip{appearance:none;flex:none;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:999px;padding:6px 12px;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer;white-space:nowrap;min-height:36px}
+.cat-chip span{color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums}
+.cat-chip[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+.cat-chip[aria-pressed="true"] span{color:var(--paper);opacity:.75}
+.cat-tag{display:inline-flex;align-items:center;padding:0 7px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--ink);font-size:.76rem;font-weight:600}
+.group-head{display:flex;align-items:baseline;gap:6px;margin:6px 2px -8px;font-size:.95rem}
+.group-head span{font-weight:400;font-size:.8rem;color:var(--muted)}
 /* "is this the same product?" check */
 .same-q{display:flex;gap:10px;align-items:flex-start;background:var(--warn-bg);color:var(--warn-ink);border-radius:8px;padding:10px}
 .bang{flex:none;display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--warn-ink);color:var(--warn-bg);font-weight:800;font-size:.9rem;line-height:1}
@@ -260,7 +275,7 @@ details.card summary{cursor:pointer;font-weight:600}
       <div class="card pick" id="pickCard">
         <div class="pick-head">
           <h2>영수증 추가</h2>
-          <p class="hint">영수증이 화면을 가득 채우게, 밝은 곳에서 반듯하게 찍어 주세요. 긴 영수증은 위에서부터 몇 장으로 나눠 찍으세요. 영수증이 없으면 직접 입력하면 돼요.</p>
+          <p class="hint">찍거나 고른 사진을 PP-OCRv5(PaddleOCR 글자 인식 모델)가 이 폰에서 읽어 상호·날짜·품목·가격으로 정리해요. 처음 읽을 때 인식 모델(약 30MB)을 한 번 내려받아요. 긴 영수증은 위에서부터 몇 장으로 나눠 찍으세요. 영수증이 없으면 직접 입력하면 돼요.</p>
         </div>
         <div class="pick-btns">
           <input type="file" id="camIn" class="sr-only" accept="image/*" capture="environment">
@@ -270,12 +285,30 @@ details.card summary{cursor:pointer;font-weight:600}
           <button type="button" id="manualBtn" class="btn big ghost" data-act="manual">직접 입력</button>
         </div>
         <ol id="pages" class="pages" aria-label="고른 사진" hidden></ol>
-        <p id="pagesHint" class="hint" hidden>옆으로 누운 사진은 ↻ 버튼으로 돌려 주세요. 여러 장이면 영수증 위쪽이 1번이 되게 순서를 맞춰 주세요.</p>
+        <p id="pagesHint" class="hint" hidden>옆으로 누운 사진은 ↻ 버튼으로 돌려 주세요. 여러 장을 고르면 사진 한 장을 영수증 한 장으로 보고 차례로 읽어요.</p>
+        <label class="check" for="oneReceiptChk" id="oneReceiptRow" hidden><input type="checkbox" id="oneReceiptChk"><span>여러 장이 긴 영수증 한 장이에요<small class="hint">켜면 고른 사진을 합쳐서 영수증 한 장으로 읽어요. 영수증 위쪽이 1번이 되게 순서를 맞춰 주세요.</small></span></label>
         <p id="scanAvail" class="warn" hidden></p>
-        <div class="actions"><button type="button" id="readBtn" class="btn primary" data-act="read" disabled>글자 읽기</button></div>
+        <div class="actions"><button type="button" id="readBtn" class="btn primary" data-act="read" disabled>영수증 읽기</button></div>
         <div id="readStatus" class="status" role="status" hidden><span class="spinner" aria-hidden="true"></span><span id="readMsg"></span><button type="button" class="btn small ghost" data-act="stop">중지</button></div>
         <p id="readErr" class="err" role="alert" hidden></p>
-        <p class="hint">글자 인식은 이 폰 안에서만 이루어지고, 사진은 어디로도 보내지 않아요. 처음 한 번은 인터넷으로 한글 인식 데이터를 내려받아요.</p>
+        <div id="batchActs" class="actions" hidden>
+          <button type="button" class="btn small" data-act="batch-retry">이 사진 다시 읽기</button>
+          <button type="button" class="btn small ghost" data-act="batch-skip">이 사진 건너뛰기</button>
+          <button type="button" class="btn small ghost" data-act="batch-end">나머지 그만하기</button>
+        </div>
+        <p class="hint">글자 인식은 이 폰 안에서만 이루어지고, 사진은 어디로도 보내지 않아요. 저장한 사진과 기록도 이 폰 안에만 있어요.</p>
+      </div>
+      <div class="card" id="pasteCard">
+        <div class="pick-head">
+          <h2>갤럭시 텍스트 추출로 넣기</h2>
+          <p class="hint">사진 읽기가 잘 안 될 때 쓸 수 있는 방법이에요. 갤러리에서 영수증 사진을 열고 <b>T</b>(텍스트 추출) → 전체 선택 → <b>공유</b> → <b>최저가 장부</b>를 고르면 바로 확인 화면이 열려요. 공유 목록에 없으면 <b>복사</b>한 뒤 아래 칸에 붙여 넣으세요.</p>
+        </div>
+        <label class="field" for="pasteText"><span>영수증 글자</span><textarea id="pasteText" rows="5" placeholder="여기에 영수증 글자를 붙여 넣으세요" autocomplete="off"></textarea></label>
+        <div class="actions">
+          <button type="button" class="btn primary" data-act="paste-parse">글자 해석하기</button>
+          <button type="button" class="btn" id="clipBtn" data-act="paste-clip">복사한 글자 붙여넣기</button>
+        </div>
+        <p id="pasteErr" class="err" role="alert" hidden></p>
       </div>
       <p class="demo"><button type="button" class="link" data-act="demo">예시 영수증으로 확인 화면 미리 보기</button></p>
     </div>
@@ -285,13 +318,15 @@ details.card summary{cursor:pointer;font-weight:600}
 
   <section id="view-items" class="view" aria-label="품목" hidden>
     <div class="toolbar">
-      <input type="search" id="q" placeholder="상품 검색 (예: 우유)" aria-label="상품 검색">
+      <input type="search" id="q" placeholder="상품·분류·메모 검색 (예: 우유, 간약)" aria-label="상품, 분류, 메모로 검색">
       <select id="sort" aria-label="정렬">
         <option value="recent">최근 산 순</option>
         <option value="name">이름순</option>
         <option value="count">많이 산 순</option>
+        <option value="cat">분류별</option>
       </select>
     </div>
+    <div id="catChips" class="cat-chips" role="group" aria-label="분류로 골라 보기" hidden></div>
     <div id="itemList"></div>
   </section>
 
@@ -313,7 +348,7 @@ details.card summary{cursor:pointer;font-weight:600}
     </div>
     <div class="card">
       <h2>백업 불러오기</h2>
-      <p class="hint">백업 파일의 영수증과 상품을 지금 기록에 합쳐요. 지금 있는 기록은 지우지 않고, 같은 영수증이 양쪽에 있으면 더 최근에 고친 쪽을 남겨요. 다른 폰에서 만든 백업도 불러올 수 있어요.</p>
+      <p class="hint">백업 파일의 영수증과 상품을 지금 기록에 합쳐요. 지금 있는 기록은 지우지 않고, 같은 영수증이 양쪽에 있으면 더 최근에 고친 쪽을 남겨요. 다른 폰이나 claude.ai 페이지에서 만든 백업도 불러올 수 있어요.</p>
       <div class="actions">
         <input type="file" id="bkFile" class="sr-only" accept=".json,application/json">
         <label for="bkFile" class="btn">백업 파일 고르기</label>
