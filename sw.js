@@ -1,5 +1,5 @@
 /* 인터넷이 없어도 열리도록 앱 파일과 글자 인식 실행기를 이 폰에 보관한다. */
-const VERSION = "v3";
+const VERSION = "v4";
 const SHELL = `shell-${VERSION}`, CDN = `cdn-${VERSION}`;
 const FILES = ["./", "./index.html", "./app.js", "./parse.js", "./manifest.webmanifest",
   "./icons/icon-192.png", "./icons/icon-512.png", "./icons/apple-touch-icon.png",

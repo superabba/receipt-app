@@ -143,7 +143,7 @@
       s.last = s.buys[0];
       // newest first, strict "<" keeps the most recent purchase when prices tie;
       // a free or unread (0원) line never counts as the lowest price
-      s.min = s.buys.filter(b => b.unit > 0).reduce((best, b) => (!best || b.unit < best.unit - 1e-9) ? b : best, null) || s.last;
+      s.min = s.buys.filter(b => b.unit > 0).reduce((best, b) => (!best || b.unit < best.unit - 1e-9) ? b : best, null);
     }
     return m;
   }
@@ -176,7 +176,7 @@
     return [...m.entries()].sort((a, b) => b[1] - a[1]).map(x => x[0]);
   }
   const lastUsed = id => { const s = S.stats.get(id); return s ? s.last.date + s.last.time : ""; };
-  const minOf = id => { const s = S.stats.get(id); return s ? `최저 ${won(s.min.unit)}` : ""; };
+  const minOf = id => { const s = S.stats.get(id); return s && s.min ? `최저 ${won(s.min.unit)}` : ""; };
 
   async function reload() {
     const [r, p] = await Promise.all([DB.all("receipts"), DB.all("products")]);
@@ -508,14 +508,17 @@
       bs.sort((a, b) => (a.u - a.hl) - (b.u - b.hl));
       const rows = [];
       for (const b of bs) {
-        let row = null, best = 1.1;
+        // The smaller of the two distances decides. When two rows fit about equally well (a single tilted box can
+        // point at the row above while it stands level with its own), the row at the box's own height wins.
+        let row = null, best = 1.1, level = 0;
         for (const r of rows) {
           const a = r.items[r.items.length - 1];
           if (a.u + a.hl > b.u - b.hl + 1.5 * b.ht) continue;   // side by side only
           // half of the way by the left box's slope, half by the right one's
           const mid = (a.u + b.u) / 2, gap = Math.abs((b.v - b.k * (b.u - mid)) - (a.v + a.k * (mid - a.u)));
-          const off = Math.min(gap, Math.abs(b.v - a.v)) / Math.min(a.ht, b.ht);
-          if (off < best) { best = off; row = r; }
+          const h = Math.min(a.ht, b.ht), lv = Math.abs(b.v - a.v) / h, off = Math.min(gap / h, lv);
+          if (off >= 1.1) continue;
+          if (!row || off < best - 0.2 || (off < best + 0.2 && lv < level)) { best = off; level = lv; row = r; }
         }
         if (row) row.items.push(b); else rows.push({ items: [b] });
       }
@@ -541,18 +544,25 @@
         await cache.delete(path);
       }
     } catch { cache = null; }
-    const res = await fetch(path);
-    if (!res.ok) throw new Error(path + " " + res.status);
+    // a download that stands still for a minute counts as failed, so the next try starts anew
+    const ctl = new AbortController();
+    let timer;
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), 60000); };
+    alive();
     let buf;
-    if (res.body && res.body.getReader) {
-      const rd = res.body.getReader(), parts = [];
-      let n = 0;
-      for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); n += value.length; tick(value.length); }
-      const all = new Uint8Array(n);
-      let o = 0;
-      for (const v of parts) { all.set(v, o); o += v.length; }
-      buf = all.buffer;
-    } else { buf = await res.arrayBuffer(); tick(buf.byteLength); }
+    try {
+      const res = await fetch(path, { signal: ctl.signal });
+      if (!res.ok) throw new Error(path + " " + res.status);
+      if (res.body && res.body.getReader) {
+        const rd = res.body.getReader(), parts = [];
+        let n = 0;
+        for (;;) { const { done, value } = await rd.read(); if (done) break; alive(); parts.push(value); n += value.length; tick(value.length); }
+        const all = new Uint8Array(n);
+        let o = 0;
+        for (const v of parts) { all.set(v, o); o += v.length; }
+        buf = all.buffer;
+      } else { buf = await res.arrayBuffer(); tick(buf.byteLength); }
+    } finally { clearTimeout(timer); }
     if (buf.byteLength !== size) throw new Error(`${path} ${buf.byteLength}/${size}`);
     if (cache) try { await cache.put(path, new Response(buf.slice(0))); } catch {}
     return buf;
@@ -622,24 +632,94 @@
     return m.lines;
   }
   // A long receipt shot in parts: when the first photo's last lines come again, in the same order, at the top of
-  // the next photo, they are kept once. The same line is rarely read twice exactly alike, so spaces are ignored and
-  // a letter may differ, but the digits must agree. Up to two cut-off lines at either photo's edge are allowed.
-  function sameLine(a, b) {
-    const x = a.replace(/\s/g, ""), y = b.replace(/\s/g, "");
-    return x === y || (x.replace(/\D/g, "") === y.replace(/\D/g, "") && P.dice(x, y) >= 0.7);
+  // the next photo, they are kept once. The same line is rarely read twice exactly alike, so in a run of lines some
+  // letters may differ. One line alone must be the same: two flavours of one product can differ in one word.
+  // Where the two photos disagree about a price or a name, one copy is kept with a low score, so its item is marked
+  // for checking; a copy that lost its name or its price gives way to the whole one.
+  const plain = t => t.replace(/(\d)\s*원/g, "$1").replace(/(\d)\s*[,.]\s*(?=\d{3}(?!\d))/g, "$1");
+  const lettersOf = t => plain(t).replace(/[^\p{L}]/gu, "");
+  const numbersOf = t => (plain(t).match(/\d+/g) || []).join(" ");
+  function edits(a, b) {
+    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      row = next;
+    }
+    return row[b.length];
   }
+  const closeName = (p, q) => { const n = Math.min(p.length, q.length); return n > 1 && edits(p, q) <= Math.max(1, Math.floor(n / 3)); };
+  // 3: read alike, 2: the same line, 1: probably (counts only among lines that surely match), 0: another line
+  function lineMatch(a, b) {
+    const p = lettersOf(a), q = lettersOf(b), x = numbersOf(a), y = numbersOf(b), n = Math.min(p.length, q.length);
+    if (!p && !q && !x && !y) return a.replace(/\s/g, "") === b.replace(/\s/g, "") ? 3 : 0;
+    if (p === q && x === y) return 3;
+    const near = p === q || (n >= 4 && edits(p, q) <= Math.max(1, Math.floor(n / 6)));
+    const dx = x.replace(/ /g, ""), dy = y.replace(/ /g, "");
+    if (x === y) return near ? 2 : P.dice(p, q) >= 0.5 || closeName(p, q) || (n < 2 && dx.length >= 4) ? 1 : 0;
+    if (p === q && n > 1 && (!x || !y)) return 1;
+    return near && Math.min(dx.length, dy.length) >= 3 && edits(dx, dy) <= 1 ? 1 : 0;
+  }
+  // Is a line at a photo's edge a damaged copy of the line the other photo has in that place?
+  function copyOf(line, twin) {
+    const p = lettersOf(line), q = lettersOf(twin || "");
+    if (p.length > 1 && q.length > 1) return q.includes(p) || P.dice(p, q) >= 0.5 || (numbersOf(line) === numbersOf(twin) && closeName(p, q));
+    const x = numbersOf(line).replace(/ /g, "");
+    return x.length > 1 && numbersOf(twin || "").replace(/ /g, "").includes(x);
+  }
+  const hasPrice = t => /\d[\d,.]{2,}\D{0,3}$/.test(t);
   function joinParts(prev, next) {
-    const a = prev.map(l => l.text), b = next.map(l => l.text);
-    for (let k = Math.min(20, a.length, b.length); k > 0; k--) {
+    const doubt = new Set(), whole = new Map(), both = [...prev, ...next];
+    // Do these lines add up to the receipt's total? When the total is in, it has the last word: the same thing bought
+    // twice looks just like one line in both photos.
+    const fits = lines => { const r = P.parseReceipt(lines); return r.total != null && r.items.reduce((a, i) => a + i.amount - i.discount, 0) - r.receiptDiscount === r.total; };
+    const named = l => lettersOf(l.text).length > 1, priced = l => numbersOf(l.text) !== "";
+    const better = (l, o) => named(l) !== named(o) ? (named(l) ? l : o) : priced(l) !== priced(o) ? (priced(l) ? l : o) : (o.conf || 0) > (l.conf || 0) ? o : l;
+    // Lines outside the shared run: a damaged copy or a line without a price goes, a line with its own price stays.
+    // After three shared lines the place is certain, so a poorly read line there is the other photo's line, cut in two.
+    const extra = (list, twins, k) => list.filter((l, j) => {
+      const twin = twins[j];
+      if (!hasPrice(l.text)) return false;
+      if (twin && k > 2 && l.conf < 90 && hasPrice(twin.text)) return false;
+      if (!twin || !copyOf(l.text, twin.text)) return true;
+      const same = numbersOf(l.text) === numbersOf(twin.text), p = lettersOf(l.text), q = lettersOf(twin.text);
+      if (same && named(l) && !named(twin)) whole.set(twin, l);        // the other photo lost the name of this line
+      else if (hasPrice(twin.text) && (!same || !q.includes(p))) doubt.add(twin);
+      return false;
+    });
+    for (let k = Math.min(20, prev.length, next.length); k > 0; k--) {
       for (const [cutA, cutB] of k < 2 ? [[0, 0]] : [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0], [0, 2], [2, 1], [1, 2], [2, 2]]) {
-        const from = a.length - cutA - k;
-        if (from < 0 || cutB + k > b.length) continue;
-        let i = 0;
-        while (i < k && sameLine(a[from + i], b[cutB + i])) i++;
-        if (i === k) return [...prev.slice(0, a.length - cutA), ...next.slice(cutB + k)];
+        const from = prev.length - cutA - k;
+        if (from < 0 || cutB + k > next.length) continue;
+        const run = [];
+        let maybe = 0;
+        for (let i = 0; i < k; i++) {
+          const l = prev[from + i], o = next[cutB + i], m = lineMatch(l.text, o.text), keep = better(l, o);
+          if (!m || (k === 1 && m < 3) || (m === 1 && ++maybe > Math.max(1, k / 3))) break;
+          if (m < 3) doubt.add(keep);
+          run.push(keep);
+        }
+        if (run.length < k || (k === 2 && maybe && !run.some(l => !doubt.has(l)))) { doubt.clear(); continue; }
+        const twinsB = next.slice(0, cutB).map((_, j) => prev[from - cutB + j]);
+        const joined = [
+          ...prev.slice(0, from), ...extra(next.slice(0, cutB), twinsB, k), ...run,
+          ...extra(prev.slice(from + k), next.slice(cutB + k), k), ...next.slice(cutB + k),
+        ].map(l => whole.get(l) || l).map(l => doubt.has(l) ? { ...l, conf: Math.min(l.conf == null ? 100 : l.conf, 50) } : l);
+        if (fits(joined) || !fits(both)) return joined;
+        return both.map((l, i) => i >= prev.length + cutB && i < prev.length + cutB + k ? { ...l, conf: 50 } : l);
       }
     }
-    return [...prev, ...next];
+    // A few lines in common, each read a little differently: the same lines, or other flavours at the same price?
+    // The receipt's total decides.
+    for (let k = Math.min(3, prev.length, next.length); k > 0; k--) {
+      const ends = prev.slice(-k), heads = next.slice(0, k);
+      if (!ends.every((l, i) => lineMatch(l.text, heads[i].text))) continue;
+      for (const pick of [better, l => l, (l, o) => o]) {
+        const once = [...prev.slice(0, -k), ...ends.map((l, i) => ({ ...pick(l, heads[i]), conf: 50 })), ...next.slice(k)];
+        if (fits(once) && !fits(both)) return once;
+      }
+    }
+    return both;
   }
   // Reads the given photos as ONE receipt with PP-OCRv5. Resolves { r, rawText }; rejects { code }.
   async function readWithOcr(pages, signal, progress) {
@@ -730,11 +810,13 @@
     const ctl = new AbortController();
     j.state = "reading"; j.ctl = ctl; j.err = null;
     const onScreen = () => S.batch === b && b.jobs[b.cur] === j && j.ctl === ctl && !S.draft;
+    const stale = () => j.ctl !== ctl || ctl.signal.aborted;   // stopped, or read again since: this result is not wanted
     try {
-      j.res = await readWithOcr([j.page], ctl.signal, msg => { if (onScreen()) setReading(true, `${batchLabel()} · ${msg}`); });
-      j.state = "done";
+      const res = await readWithOcr([j.page], ctl.signal, msg => { if (onScreen()) setReading(true, `${batchLabel()} · ${msg}`); });
+      if (stale()) return;
+      j.res = res; j.state = "done";
     } catch (e) {
-      if (e && e.code === "cancelled") return;
+      if (stale() || (e && e.code === "cancelled")) return;
       j.state = "error"; j.err = e;
     }
     if (onScreen()) showBatchCurrent();
@@ -856,7 +938,10 @@
     if (!it.productId) return it.name.trim() ? "처음 기록하는 상품" : "";
     const s = S.draftStats.get(it.productId);
     if (!s) return "처음 기록하는 상품";
-    const m = s.min, diff = Math.round(u - m.unit);
+    const m = s.min;
+    if (!m) return "가격이 적힌 기록이 아직 없는 상품";
+    if (!(u > 0)) return `최저 ${won(m.unit)} · ${esc(where(m))}`;   // a free line is not a new lowest price
+    const diff = Math.round(u - m.unit);
     if (diff < 0) return `<b class="good">최저가 갱신</b> 이전 최저 ${won(m.unit)} · ${esc(where(m))}`;
     if (diff === 0) return `최저가와 같아요 · ${esc(where(m))}`;
     return `<b class="bad">+${won(diff)}</b> 최저 ${won(m.unit)} · ${esc(where(m))}`;
@@ -1168,7 +1253,9 @@
     const d = S.draft;
     if (!d || d.example || S.dbState !== "ready") return;
     const errEl = byId("saveErr");
-    const items = d.items.filter(it => it.name.trim() || it.raw.trim() || it.amount);
+    // what is saved is what was on screen when 저장 was pressed: a copy, checked once
+    const items = d.items.filter(it => it.name.trim() || it.raw.trim() || it.amount).map(it => ({ ...it }));
+    const top = { store: d.store.trim(), branch: d.branch.trim(), date: d.date, time: d.time || "", total: d.total ?? null, receiptDiscount: d.receiptDiscount || 0 };
     const problems = [];
     if (!d.store.trim()) problems.push("상호를 넣어 주세요.");
     if (!validDate(d.date)) problems.push("날짜를 넣어 주세요.");
@@ -1179,10 +1266,10 @@
     if (problems.length) { errEl.textContent = problems.join(" "); errEl.hidden = false; return; }
     errEl.hidden = true;
     const label = btn.textContent;
-    btn.disabled = true; S.saving = true;
-    const prevStats = computeStats(d.editingId), now = nowIso();
+    btn.disabled = true; S.saving = true; byId("review").inert = true;
     let lost = 0;
     try {
+      const prevStats = computeStats(d.editingId), now = nowIso();
       const photos = [];
       const ownPages = d.pages || S.pages;
       if (!d.editingId && !d.manual && d.source !== "text" && ownPages.length) {
@@ -1225,15 +1312,15 @@
           if (addTo(t.rec.aliases, alias)) t.changed = true;
           if (addTo(t.rec.barcodes, it.barcode)) t.changed = true;
           // a category typed here is the product's category from now on (an empty box changes nothing)
-          if (cat && cat !== (t.rec.category || "")) { t.rec.category = cat; t.changed = true; }
-          if (memo && memo !== (t.rec.memo || "")) { t.rec.memo = memo; t.changed = true; }
+          const was = S.pById.get(pid);
+          if (cat && cat !== (was.category || "")) { t.rec.category = cat; t.changed = true; }
+          if (memo && memo !== (was.memo || "")) { t.rec.memo = memo; t.changed = true; }
         }
         const amount = it.amount || 0, discount = it.discount || 0;
         outItems.push({ raw: it.raw.trim(), productId: pid, name, spec, qty: it.qty, amount, discount, paid: amount - discount, barcode: it.barcode || "" });
       }
       const body = {
-        id: d.editingId || uid(), store: d.store.trim(), branch: d.branch.trim(), date: d.date, time: d.time || "",
-        total: d.total ?? null, receiptDiscount: d.receiptDiscount || 0, items: outItems,
+        id: d.editingId || uid(), ...top, items: outItems,
         photoIds: d.editingId ? (d.photoIds || []) : photos.map(p => p.id),
         createdAt: d.createdAt || now, updatedAt: now,
       };
@@ -1253,7 +1340,7 @@
       btn.disabled = false; btn.textContent = label;
       errEl.textContent = dbErrMsg(e);
       errEl.hidden = false;
-    } finally { S.saving = false; }
+    } finally { S.saving = false; byId("review").inert = false; }
   }
   function requestPersist() {
     if (LS.get("persistAsked", false) || !(navigator.storage && navigator.storage.persist)) return;
@@ -1262,9 +1349,11 @@
   }
   function showSaved(rc, prev, wasEdit, newIds) {
     const better = [], worse = [], first = [];
+    let free = 0;
     for (const it of rc.items) {
       const s = prev.get(it.productId), u = unitOf(it);
       if (!s) first.push(it);
+      else if (!s.min || !(u > 0)) free++;
       else if (u < s.min.unit - 0.5) better.push({ it, u, m: s.min });
       else if (u > s.min.unit + 0.5) worse.push({ it, u, m: s.min });
     }
@@ -1287,7 +1376,8 @@
       ${worse.length ? `<div><h3 class="bad">전에 더 싸게 산 품목 ${worse.length}개</h3><ul>${worse.map(x => li(x, `최저 ${won(x.m.unit)} · ${esc(where(x.m))} (+${won(x.u - x.m.unit)})`)).join("")}</ul></div>` : ""}
       ${first.length ? `<p class="hint">처음 기록한 상품 ${first.length}개</p>` : ""}
       ${similarNew ? `<p class="warn">새로 저장한 상품 중 ${similarNew}개는 비슷한 상품이 이미 있어요. 품목 탭에서 <span class="bang-sm" aria-hidden="true">!</span> 표시를 눌러 같은 상품이면 합칠 수 있어요.</p>` : ""}
-      ${!better.length && !worse.length && !first.length ? `<p class="hint">모든 품목이 지금까지의 최저가와 같아요.</p>` : ""}
+      ${free ? `<p class="hint">0원이거나 전에 산 가격이 없어서 비교하지 못한 품목 ${free}개</p>` : ""}
+      ${!better.length && !worse.length && !first.length && !free ? `<p class="hint">모든 품목이 지금까지의 최저가와 같아요.</p>` : ""}
       <div class="actions">${more
         ? `<button type="button" class="btn primary" data-act="batch-next">다음 영수증 보기 (${nextNo})</button><button type="button" class="btn ghost" data-act="batch-end">나머지 그만하기</button>`
         : `<button type="button" class="btn primary" data-act="next">${wasEdit ? "스캔으로" : "다음 영수증"}</button><button type="button" class="btn" data-act="goto-items">품목 보기</button>`}</div>
@@ -1380,13 +1470,13 @@
       : byRecent);
     if (!list.length) { el.innerHTML = `<div class="empty"><p>${qRaw ? `‘${esc(qRaw)}’와 맞는 상품이 없어요.` : "이 분류에 해당하는 상품이 없어요."}</p></div>`; return; }
     const row = ({ p, s }) => {
-      const open = S.openP === p.id, m = s.min, l = s.last, up = l.unit - m.unit;
+      const open = S.openP === p.id, m = s.min || s.last, l = s.last, up = l.unit - m.unit;
       const per = unitLabel(p.spec) === "100g당" ? `<span class="per">100g당</span>` : "";
       const sim = (S.similar.get(p.id) || []).length;
       return `<div class="pitem${open ? " open" : ""}">
         <button type="button" class="prow" data-act="toggle-p" data-id="${esc(p.id)}" aria-expanded="${open}">
           <span class="pname">${esc(p.name)}${p.spec ? `<small>${esc(p.spec)}</small>` : ""}${sim ? `<span class="bang-sm" title="비슷한 상품이 따로 있어요">!</span>` : ""}</span>
-          <span class="pmin"><span class="lbl">최저</span> <em>${won(m.unit)}</em>${per}</span>
+          <span class="pmin"><span class="lbl">최저</span> <em>${s.min ? won(m.unit) : "–"}</em>${per}</span>
           <span class="pmeta">${p.category ? `<span class="cat-tag">${esc(p.category)}</span>` : ""}<span>${fmtDate(m.date, true)} · ${esc(storeName(m))}</span><span>최근 ${won(l.unit)}${up > 0.5 ? ` <b class="bad">+${won(up)}</b>` : ""}</span><span>${s.buys.length}회 구매</span>${sim ? `<span class="bad">비슷한 상품 ${sim}개 확인</span>` : ""}</span>
           ${p.memo ? `<span class="memo-line">메모 · ${esc(p.memo)}</span>` : ""}
         </button>
@@ -1629,7 +1719,7 @@
         if (!p || typeof p.id !== "string" || typeof p.name !== "string") continue;
         const ex = putP.get(p.id) || exP.get(p.id);
         if (ex) {
-          const newer = stamp(p) > stamp(ex) ? p : ex;
+          const newer = stamp(p) > stamp(ex) ? { ...p, category: p.category || ex.category || "", memo: p.memo || ex.memo || "" } : ex;
           putP.set(p.id, { ...newer, aliases: uni(ex.aliases, p.aliases), barcodes: uni(ex.barcodes, p.barcodes), notSame: uni(ex.notSame, p.notSame) });
           continue;
         }
