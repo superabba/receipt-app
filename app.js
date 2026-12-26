@@ -856,8 +856,10 @@
 
   /* ---------- review: drafts ---------- */
   const blankItem = () => ({ raw: "", name: "", spec: "", ocrName: "", ocrSpec: "", qty: 1, amount: 0, discount: 0, barcode: "", uncertain: false, productId: null, how: "", dismissed: false, notSameIds: [], category: "", memo: "" });
+  const itemsSum = d => d.items.reduce((a, it) => a + (it.amount || 0) - (it.discount || 0), 0);
+  const itemsTotal = d => d.items.some(it => it.amount) ? Math.max(0, itemsSum(d) - (d.receiptDiscount || 0)) : null;
   const manualDraft = () => ({
-    manual: true, store: "", branch: "", date: today(), dateMissing: false, time: "", total: null, receiptDiscount: 0,
+    manual: true, store: "", branch: "", date: today(), dateMissing: false, time: "", total: null, totalAuto: true, receiptDiscount: 0,
     items: [blankItem()], photoIds: null, editingId: null, createdAt: null, example: false, rawText: "", note: "",
   });
   function exampleDraft() {
@@ -949,17 +951,17 @@
   function itemHtml(it, i, manual) {
     const top = manual
       ? `<span class="it-no">품목 ${i + 1}</span>`
-      : `<input data-f="raw" value="${esc(it.raw)}" aria-label="영수증에 찍힌 이름" placeholder="영수증에 찍힌 이름" autocomplete="off">`;
+      : `<input data-f="raw" autocorrect="off" value="${esc(it.raw)}" aria-label="영수증에 찍힌 이름" placeholder="영수증에 찍힌 이름">`;
     return `<div class="it${it.uncertain ? " unsure" : ""}" data-i="${i}">
       <div class="it-top">${top}<button type="button" class="icon-btn" data-act="del-item" aria-label="이 품목 빼기">✕</button></div>
       <div class="it-prod">
-        <label class="mini"><span>상품명</span><input data-f="name" value="${esc(it.name)}" placeholder="예: 서울우유 흰우유" autocomplete="off" enterkeyhint="next"></label>
-        <label class="mini"><span>규격</span><input data-f="spec" value="${esc(it.spec)}" placeholder="1L, 500g" autocomplete="off" enterkeyhint="next"></label>
+        <label class="mini"><span>상품명</span><input data-f="name" autocorrect="off" value="${esc(it.name)}" placeholder="예: 서울우유 흰우유" enterkeyhint="next"></label>
+        <label class="mini"><span>규격</span><input data-f="spec" autocorrect="off" value="${esc(it.spec)}" placeholder="1L, 500g" enterkeyhint="next"></label>
       </div>
       <div class="ac-slot" data-k="ac"></div>
-      <label class="mini"><span>분류 <small>같은 종류끼리 묶어 찾을 때 (예: 간약, 유산균)</small></span><span class="cat-field"><input data-f="category" value="${esc(it.category || "")}" placeholder="안 넣어도 돼요" autocomplete="off" enterkeyhint="next"><button type="button" class="icon-btn cat-open" data-act="cat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
+      <label class="mini"><span>분류 <small>같은 종류끼리 묶어 찾을 때 (예: 간약, 유산균)</small></span><span class="cat-field"><input data-f="category" autocorrect="off" value="${esc(it.category || "")}" placeholder="안 넣어도 돼요" enterkeyhint="next"><button type="button" class="icon-btn cat-open" data-act="cat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
       <div class="ac-slot" data-k="acCat"></div>
-      <label class="mini"><span>메모 <small>이 상품에 남겨 둘 내용 (예: 하루 2번 식후, 약사 추천)</small></span><textarea data-f="memo" rows="2" placeholder="안 넣어도 돼요" autocomplete="off">${esc(it.memo || "")}</textarea></label>
+      <label class="mini"><span>메모 <small>이 상품에 남겨 둘 내용 (예: 하루 2번 식후, 약사 추천)</small></span><textarea data-f="memo" autocorrect="off" rows="2" placeholder="안 넣어도 돼요">${esc(it.memo || "")}</textarea></label>
       <div class="it-nums">
         <label class="mini"><span>수량</span><input data-f="qty" inputmode="decimal" value="${esc(fmtQty(it.qty))}" autocomplete="off"></label>
         <label class="mini"><span>금액</span><input data-f="amount" inputmode="numeric" value="${it.amount ? esc(it.amount) : ""}" placeholder="0" autocomplete="off"></label>
@@ -1005,8 +1007,20 @@
   function updateTotals() {
     const d = S.draft, sumEl = byId("tsum"), chk = byId("tcheck");
     if (!d || !sumEl) return;
-    const sum = d.items.reduce((a, it) => a + (it.amount || 0) - (it.discount || 0), 0);
+    const sum = itemsSum(d);
     sumEl.textContent = won(sum);
+    // Typed in by hand: the total follows the items until the user writes a total of their own. Emptying the field turns it on again.
+    if (d.totalAuto) {
+      const el = byId("review").querySelector('[data-f="total"]');
+      d.total = itemsTotal(d);
+      if (el && el !== document.activeElement) el.value = d.total ?? "";
+    }
+    if (d.manual && (d.receiptDiscount || 0) > sum) { chk.className = "tcheck warn"; chk.textContent = "영수증 전체 할인이 품목 합계보다 커요. 할인 칸을 확인해 주세요."; return; }
+    if (d.totalAuto) {
+      chk.className = "tcheck";
+      chk.textContent = d.total == null ? "품목에 금액을 넣으면 영수증 합계가 자동으로 들어가요." : "품목 금액을 더해 자동으로 넣었어요. 실제 낸 돈과 다르면 고쳐 주세요.";
+      return;
+    }
     if (d.total == null) { chk.className = "tcheck"; chk.textContent = "영수증 합계를 넣으면 품목 합계와 맞는지 확인해 드려요."; return; }
     const diff = d.total - (sum - (d.receiptDiscount || 0));
     const tip = d.source === "ocr" ? " 아래 ‘인식된 글자 보기’와 사진을 비교해 보세요." : "";
@@ -1045,8 +1059,8 @@
       <div class="slip-head"><span class="eyebrow">${eyebrow}</span><p class="hint">${hint}</p>${d.readBy ? `<p class="hint">${esc(d.readBy)}</p>` : ""}</div>
       ${d.note ? `<p class="warn">${esc(d.note)}</p>` : ""}
       <div class="fields">
-        <label class="field"><span>상호</span><input data-f="store" value="${esc(d.store)}" placeholder="예: 이마트" autocomplete="off"></label>
-        <label class="field"><span>지점</span><input data-f="branch" value="${esc(d.branch)}" placeholder="예: 성수점" autocomplete="off"></label>
+        <label class="field"><span>상호</span><input data-f="store" autocorrect="off" value="${esc(d.store)}" placeholder="예: 이마트"></label>
+        <label class="field"><span>지점</span><input data-f="branch" autocorrect="off" value="${esc(d.branch)}" placeholder="예: 성수점"></label>
         <label class="field"><span>날짜${d.dateMissing ? ' <b class="bad">· 못 읽어서 오늘로 넣었어요</b>' : ""}</span><input type="date" data-f="date" value="${esc(d.date)}"></label>
         <label class="field"><span>시각</span><input type="time" data-f="time" value="${esc(d.time)}"></label>
       </div>
@@ -1186,7 +1200,7 @@
       else if (f === "amount") it.amount = int(t.value) ?? 0;
       else if (f === "discount") it.discount = Math.abs(int(t.value) ?? 0);
       updateItemDerived(card, it);
-    } else if (f === "total") d.total = int(t.value);
+    } else if (f === "total") { d.total = int(t.value); if (d.manual) d.totalAuto = !t.value.trim(); }
     else if (f === "receiptDiscount") d.receiptDiscount = Math.abs(int(t.value) ?? 0);
     else if (f === "date") { d.date = t.value; d.dateMissing = false; }
     else { d[f] = t.value; if (f === "store" || f === "branch") showHeadAc(f); }
@@ -1202,6 +1216,7 @@
   review.addEventListener("focusout", e => {
     const t = e.target, f = t.dataset && t.dataset.f;
     if (!f) return;
+    if (f === "total") setTimeout(updateTotals);
     setTimeout(() => {
       const a = document.activeElement;
       if (a && a.closest && a.closest(".ac")) return;
@@ -1248,13 +1263,122 @@
     }
   });
 
+  /* ---------- 한글 지우기: 글자 하나가 아니라 마지막 자음·모음 하나씩 ---------- */
+  // While a letter is being composed the keyboard already does this. A finished letter is deleted whole, so what is left
+  // of it is put back here: 값 → 갑 → 가 → ㄱ. The keyboard does not know that letter is open again, so a consonant or
+  // vowel typed next to it is joined to it here too, but never while the keyboard is still composing.
+  const hangul = (() => {
+    const CHO = [..."ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"], JUNG = [..."ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"], JONG = ["", ..."ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"];
+    const PAIR = { "ㄳ": "ㄱㅅ", "ㄵ": "ㄴㅈ", "ㄶ": "ㄴㅎ", "ㄺ": "ㄹㄱ", "ㄻ": "ㄹㅁ", "ㄼ": "ㄹㅂ", "ㄽ": "ㄹㅅ", "ㄾ": "ㄹㅌ", "ㄿ": "ㄹㅍ", "ㅀ": "ㄹㅎ", "ㅄ": "ㅂㅅ", "ㅘ": "ㅗㅏ", "ㅙ": "ㅗㅐ", "ㅚ": "ㅗㅣ", "ㅝ": "ㅜㅓ", "ㅞ": "ㅜㅔ", "ㅟ": "ㅜㅣ", "ㅢ": "ㅡㅣ" };
+    const ONE = Object.fromEntries(Object.entries(PAIR).map(([k, v]) => [v, k]));
+    const isLetter = c => c >= "가" && c <= "힣", isJamo = c => c >= "ㄱ" && c <= "ㅣ";
+    const make = (c, v, f) => String.fromCharCode(0xAC00 + (CHO.indexOf(c) * 21 + JUNG.indexOf(v)) * 28 + JONG.indexOf(f || ""));
+    const split = ch => { const n = ch.charCodeAt(0) - 0xAC00; return [CHO[Math.floor(n / 588)], JUNG[Math.floor(n / 28) % 21], JONG[n % 28]]; };
+    const keys = ch => (isLetter(ch) ? split(ch).filter(Boolean) : [ch]).flatMap(j => [...(PAIR[j] || j)]);
+    function dropLast(ch) {
+      const [c, v, f] = split(ch);
+      if (f) return make(c, v, PAIR[f] ? PAIR[f][0] : "");
+      return PAIR[v] ? make(c, PAIR[v][0]) : c;
+    }
+    // types the text again, key by key, the way a two-set keyboard puts letters together
+    function join(text) {
+      let out = "", c = "", v = "", f = "";
+      const flush = () => { out += c && v ? make(c, v, f) : c + v; c = v = f = ""; };
+      for (const k of [...text].flatMap(keys)) {
+        if (JUNG.includes(k)) {
+          if (f) { const last = PAIR[f] ? PAIR[f][1] : f; f = PAIR[f] ? PAIR[f][0] : ""; flush(); c = last; v = k; }
+          else if (!v) v = k;
+          else if (ONE[v + k]) v = ONE[v + k];
+          else { flush(); v = k; }
+        } else if (c && v && !f && JONG.includes(k)) f = k;
+        else if (f && ONE[f + k]) f = ONE[f + k];
+        else { flush(); c = k; }
+      }
+      flush();
+      return out;
+    }
+    return { isLetter, isJamo, dropLast, join };
+  })();
+  (() => {
+    const isText = el => el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && /^(text|search)$/.test(el.type)));
+    let snap = null, keySel = null, sel = null, open = null, pend = null, composing = false, lastDel = 0, quick = 0, own = false;
+    const put = (el, value, caret) => { el.value = value; el.setSelectionRange(caret, caret); };
+    const note = e => { snap = isText(e.target) ? { el: e.target, v: e.target.value } : null; };   // the text as it was before the next change
+    const tell = el => { own = true; try { el.dispatchEvent(new Event("input", { bubbles: true })); } finally { own = false; } };
+    // Joins what was typed right after the letter that deleting left open. head and tail are the text around that place when
+    // the letter was opened; they are never touched, and if they are no longer there the letter counts as finished.
+    function mend(el) {
+      const o = open;
+      if (!o || o.el !== el) return false;
+      const v = el.value, at = el.selectionStart, from = o.head.length, zone = v.slice(from, v.length - o.tail.length);
+      if (v.length <= from + o.tail.length || !v.startsWith(o.head) || !v.endsWith(o.tail)) { open = null; return false; }
+      let n = 0;
+      while (n < zone.length && (hangul.isLetter(zone[n]) || hangul.isJamo(zone[n]))) n++;
+      const part = zone.slice(0, n), whole = n > 1 && [...part].some(hangul.isJamo) ? hangul.join(part) : part;
+      if (whole !== part) put(el, o.head + whole + zone.slice(n) + o.tail, at >= from + n ? at - n + whole.length : Math.min(at, from + whole.length));
+      // the last letter can still take a consonant; once something else follows, it is finished
+      open = n < zone.length ? null : { el, head: o.head + whole.slice(0, -1), tail: o.tail };
+      return whole !== part;
+    }
+    document.addEventListener("selectionchange", () => { const el = document.activeElement; sel = isText(el) ? { el, a: el.selectionStart, b: el.selectionEnd } : null;
+      // the caret was moved away (a tap, an arrow key): the open letter is finished
+      if (open && !composing && !(sel && open.el === el && sel.a === sel.b && sel.a === el.value.length - open.tail.length)) open = null;
+    });
+    document.addEventListener("keydown", e => { keySel = isText(e.target) ? { el: e.target, a: e.target.selectionStart, b: e.target.selectionEnd, code: e.code, repeat: e.repeat } : null; note(e); }, true);
+    document.addEventListener("focusin", note, true);
+    document.addEventListener("beforeinput", note, true);
+    document.addEventListener("input", e => {
+      const el = e.target;
+      if (own || !isText(el)) return;
+      if (pend) { clearTimeout(pend.timer); pend = null; }
+      const old = snap && snap.el === el ? snap.v : null, was = [keySel, sel].find(x => x && x.el === el), type = e.inputType || "";
+      const otherKey = keySel && keySel.code && keySel.code !== "Backspace", repeat = !!(keySel && keySel.repeat);   // phones do not say which key it was
+      note(e); keySel = null;
+      const at = el.selectionStart, v = el.value;
+      const oneGone = old != null && old.length === v.length + 1 && hangul.isLetter(old[at] || "") && old.slice(0, at) + old.slice(at + 1) === v;
+      if (oneGone && /^(deleteContentBackward|deleteCompositionText|insertCompositionText)$/.test(type) && !otherKey && !(was && was.a !== was.b)) {
+        const now = performance.now();
+        quick = now - lastDel < 90 ? quick + 1 : 0;
+        lastDel = now; open = null;
+        if (repeat || quick > 2) return;   // the key is held down: whole letters, or clearing a field takes forever
+        // Some keyboards write the rest of the letter themselves right after deleting it, so wait and see if this one does.
+        // Until then the page is not told: 사과즙 must not count as 사과 for a moment and take over its category and memo.
+        e.stopImmediatePropagation();
+        const run = leaving => {
+          pend = null;
+          if (el.value !== v) return;
+          const rest = v.slice(0, at) + hangul.dropLast(old[at]) + v.slice(at);
+          if (leaving) el.value = rest;
+          else if (document.activeElement === el && el.selectionStart === at && el.selectionEnd === at) {
+            open = { el, head: v.slice(0, at), tail: v.slice(at) };
+            put(el, rest, at + 1);
+            snap = { el, v: rest };
+          }
+          tell(el);
+        };
+        pend = { run, timer: setTimeout(run, 30, false) };
+        return;
+      }
+      if (/^delete/.test(type)) lastDel = performance.now();
+      if (!e.isComposing && mend(el)) note(e);
+    }, true);
+    document.addEventListener("compositionstart", () => { composing = true; }, true);
+    document.addEventListener("compositionend", e => { composing = false; if (isText(e.target) && mend(e.target)) tell(e.target); }, true);
+    document.addEventListener("focusout", e => {
+      composing = false;
+      if (pend) { clearTimeout(pend.timer); pend.run(true); }
+      if (isText(e.target) && mend(e.target)) tell(e.target);
+      open = null;
+    }, true);
+  })();
+
   /* ---------- save ---------- */
   async function saveDraft(btn) {
     const d = S.draft;
     if (!d || d.example || S.dbState !== "ready") return;
     const errEl = byId("saveErr");
     // what is saved is what was on screen when 저장 was pressed: a copy, checked once
-    const items = d.items.filter(it => it.name.trim() || it.raw.trim() || it.amount).map(it => ({ ...it }));
+    const items = d.items.filter(it => it.name.trim() || it.raw.trim() || it.amount || it.discount).map(it => ({ ...it }));
     const top = { store: d.store.trim(), branch: d.branch.trim(), date: d.date, time: d.time || "", total: d.total ?? null, receiptDiscount: d.receiptDiscount || 0 };
     const problems = [];
     if (!d.store.trim()) problems.push("상호를 넣어 주세요.");
@@ -1263,6 +1387,7 @@
     if (items.some(it => !it.name.trim())) problems.push("상품명이 빈 품목이 있어요.");
     if (items.some(it => !(it.qty > 0))) problems.push("수량이 0인 품목이 있어요.");
     if (items.some(it => (it.discount || 0) > (it.amount || 0))) problems.push("할인이 금액보다 큰 품목이 있어요. 할인 칸을 확인해 주세요.");
+    if (d.manual && top.receiptDiscount > itemsSum({ items })) problems.push("영수증 전체 할인이 품목 합계보다 커요. 할인 칸을 확인해 주세요.");
     if (problems.length) { errEl.textContent = problems.join(" "); errEl.hidden = false; return; }
     errEl.hidden = true;
     const label = btn.textContent;
@@ -1320,7 +1445,7 @@
         outItems.push({ raw: it.raw.trim(), productId: pid, name, spec, qty: it.qty, amount, discount, paid: amount - discount, barcode: it.barcode || "" });
       }
       const body = {
-        id: d.editingId || uid(), ...top, items: outItems,
+        id: d.editingId || uid(), ...top, manual: !!d.manual, totalAuto: !!(d.manual && d.totalAuto), items: outItems,
         photoIds: d.editingId ? (d.photoIds || []) : photos.map(p => p.id),
         createdAt: d.createdAt || now, updatedAt: now,
       };
@@ -1422,12 +1547,12 @@
       ${(p.aliases || []).length ? `<div class="aliases"><span class="hint">영수증에 찍힌 이름</span>${p.aliases.map(a => `<code>${esc(a)}</code>`).join("")}</div>` : ""}
       <div class="pedit">
         <div class="it-prod">
-          <label class="mini"><span>상품명</span><input id="pe-name-${esc(p.id)}" value="${esc(p.name)}" autocomplete="off"></label>
-          <label class="mini"><span>규격</span><input id="pe-spec-${esc(p.id)}" value="${esc(p.spec || "")}" autocomplete="off"></label>
+          <label class="mini"><span>상품명</span><input autocorrect="off" id="pe-name-${esc(p.id)}" value="${esc(p.name)}"></label>
+          <label class="mini"><span>규격</span><input autocorrect="off" id="pe-spec-${esc(p.id)}" value="${esc(p.spec || "")}"></label>
         </div>
-        <label class="mini"><span>분류 (예: 간약, 유산균)</span><span class="cat-field"><input id="pe-cat-${esc(p.id)}" value="${esc(p.category || "")}" placeholder="분류 없음" autocomplete="off"><button type="button" class="icon-btn cat-open" data-act="pcat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
+        <label class="mini"><span>분류 (예: 간약, 유산균)</span><span class="cat-field"><input autocorrect="off" id="pe-cat-${esc(p.id)}" value="${esc(p.category || "")}" placeholder="분류 없음"><button type="button" class="icon-btn cat-open" data-act="pcat-all" aria-label="등록된 분류 모두 보기">▾</button></span></label>
         <div class="ac-slot"></div>
-        <label class="mini"><span>메모</span><textarea id="pe-memo-${esc(p.id)}" rows="2" placeholder="메모 없음" autocomplete="off">${esc(p.memo || "")}</textarea></label>
+        <label class="mini"><span>메모</span><textarea autocorrect="off" id="pe-memo-${esc(p.id)}" rows="2" placeholder="메모 없음">${esc(p.memo || "")}</textarea></label>
         <div class="actions"><button type="button" class="btn small" data-act="save-p" data-id="${esc(p.id)}">이름·분류·메모 저장</button></div>
         ${others ? `<div class="merge">
           <label class="mini"><span>다른 상품과 합치기 (이 상품 기록이 고른 상품으로 옮겨가요)</span><select id="pm-${esc(p.id)}" data-merge="${esc(p.id)}"><option value="">합칠 상품 고르기</option>${others}</select></label>
@@ -1609,8 +1734,9 @@
         barcode: it.barcode || "", productId: p ? p.id : null, how: p ? "same" : "", category: p ? (p.category || "") : "", memo: p ? (p.memo || "") : "",
       };
     });
+    const manual = r.manual ?? (!(r.photoIds || []).length && !items.some(it => it.raw));   // receipts saved before this was kept: worked out
     openDraft({
-      manual: !(r.photoIds || []).length && !items.some(it => it.raw), example: false,
+      manual, totalAuto: manual && (r.total == null || (r.totalAuto ?? r.total === itemsTotal({ items, receiptDiscount: r.receiptDiscount }))), example: false,
       store: r.store || "", branch: r.branch || "", date: validDate(r.date) || today(), dateMissing: false, time: r.time || "",
       total: r.total ?? null, receiptDiscount: r.receiptDiscount || 0, items: items.length ? items : [blankItem()],
       photoIds: [...(r.photoIds || [])], editingId: r.id, createdAt: r.createdAt || null, rawText: "", note: "",
